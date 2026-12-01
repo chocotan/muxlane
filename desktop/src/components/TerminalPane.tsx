@@ -1,5 +1,5 @@
 import React, { useEffect, useRef, useState } from "react";
-import { Terminal, type ITheme } from "@xterm/xterm";
+import { Terminal, type IMarker, type ITheme } from "@xterm/xterm";
 import { FitAddon } from "@xterm/addon-fit";
 import { WebLinksAddon } from "@xterm/addon-web-links";
 import { WebglAddon } from "@xterm/addon-webgl";
@@ -7,12 +7,34 @@ import { Methods, type TermSubscribeResult } from "../shared/protocol";
 import {
   decodeKittyImageBitmap,
   KittyGraphicsScanner,
-  scanKittyPlaceholderSlices,
+  registerKittyUnicodeVersion,
+  scanKittyViewportPlaceholders,
+  type StoredKittyImage,
 } from "../shared/kittyGraphics";
 import { parseOsc52Payload } from "../shared/osc52";
 import { resolveCustomTerminalSequence } from "../shared/terminalKeys";
 import { encodeStringToBase64, type TermStreamChunk } from "../state/useMuxlaneStore";
 import type { AppTheme } from "../state/useTheme";
+
+type AgentKittyCacheEntry = {
+  images: Array<[number, StoredKittyImage]>;
+  placements: Array<[number, { cols: number; rows: number }]>;
+  lastPlacementId: number | null;
+};
+
+const MAX_CACHED_KITTY_AGENTS = 8;
+const AGENT_KITTY_CACHE = new Map<string, AgentKittyCacheEntry>();
+
+function saveAgentKittyCache(agentId: string, entry: AgentKittyCacheEntry): void {
+  if (entry.images.length === 0 && entry.placements.length === 0) return;
+  if (AGENT_KITTY_CACHE.has(agentId)) {
+    AGENT_KITTY_CACHE.delete(agentId);
+  } else if (AGENT_KITTY_CACHE.size >= MAX_CACHED_KITTY_AGENTS) {
+    const oldest = AGENT_KITTY_CACHE.keys().next().value;
+    if (oldest !== undefined) AGENT_KITTY_CACHE.delete(oldest);
+  }
+  AGENT_KITTY_CACHE.set(agentId, entry);
+}
 
 async function writeSystemClipboard(text: string, alsoSelection = true): Promise<void> {
   if (!text) return;
@@ -201,6 +223,7 @@ export const TerminalPane: React.FC<TerminalPaneProps> = ({
       allowProposedApi: true,
       theme: XTERM_THEMES[themeRef.current] ?? XTERM_THEMES.dark,
     });
+    registerKittyUnicodeVersion(term);
 
     const fit = new FitAddon();
     const links = new WebLinksAddon((_ev, uri) => {
@@ -250,6 +273,14 @@ export const TerminalPane: React.FC<TerminalPaneProps> = ({
 
     const kittyScanner = new KittyGraphicsScanner();
     const kittyBitmaps = new Map<number, ImageBitmap>();
+    const decodingIds = new Set<number>();
+    let placeholderMaskKey = "";
+    const placeholderMasks: IMarker[] = [];
+    const clearPlaceholderMasks = () => {
+      placeholderMaskKey = "";
+      for (const marker of placeholderMasks) marker.dispose();
+      placeholderMasks.length = 0;
+    };
     const directPlacements: Array<{
       id: number;
       absRow: number;
@@ -260,7 +291,49 @@ export const TerminalPane: React.FC<TerminalPaneProps> = ({
     let overlayRaf: number | null = null;
     let disposed = false;
 
+    const scheduleOverlayDraw = () => {
+      if (disposed || overlayRaf !== null) return;
+      overlayRaf = requestAnimationFrame(drawKittyOverlay);
+    };
+
+    const decodeAndStoreBitmap = (id: number) => {
+      const stored = kittyScanner.getImage(id);
+      if (!stored) return;
+      decodingIds.add(id);
+      void decodeKittyImageBitmap(stored)
+        .then((bmp) => {
+          if (disposed || kittyScanner.getImage(id) !== stored) {
+            bmp?.close();
+            return;
+          }
+          decodingIds.delete(id);
+          if (!bmp) return;
+          const prev = kittyBitmaps.get(id);
+          if (prev) prev.close();
+          kittyBitmaps.set(id, bmp);
+          scheduleOverlayDraw();
+        })
+        .catch(() => {
+          if (kittyScanner.getImage(id) === stored) decodingIds.delete(id);
+        });
+    };
+
+    const restoreCachedKittyImages = () => {
+      const cached = AGENT_KITTY_CACHE.get(agentId);
+      if (!cached) return;
+      const restoredIds = kittyScanner.importCache(cached);
+      for (const id of restoredIds) {
+        if (!kittyBitmaps.has(id)) {
+          decodeAndStoreBitmap(id);
+        }
+      }
+    };
+
+    // Preload previously-seen Kitty images for this agent so tab switches never flash garbled glyphs
+    restoreCachedKittyImages();
+
     const clearKittyBitmaps = () => {
+      clearPlaceholderMasks();
       for (const bmp of kittyBitmaps.values()) {
         try {
           bmp.close();
@@ -269,6 +342,7 @@ export const TerminalPane: React.FC<TerminalPaneProps> = ({
         }
       }
       kittyBitmaps.clear();
+      decodingIds.clear();
       directPlacements.length = 0;
     };
 
@@ -280,14 +354,15 @@ export const TerminalPane: React.FC<TerminalPaneProps> = ({
       const screenEl = container.querySelector(".xterm-screen") as HTMLElement | null;
       if (!screenEl) return;
 
-      const hostRect = container.getBoundingClientRect();
+      const offsetParent = (canvas.offsetParent as HTMLElement | null) ?? container;
+      const parentRect = offsetParent.getBoundingClientRect();
       const screenRect = screenEl.getBoundingClientRect();
       const width = Math.max(0, Math.round(screenRect.width));
       const height = Math.max(0, Math.round(screenRect.height));
       if (width === 0 || height === 0 || term.cols <= 0 || term.rows <= 0) return;
 
-      const left = screenRect.left - hostRect.left;
-      const top = screenRect.top - hostRect.top;
+      const left = screenRect.left - parentRect.left;
+      const top = screenRect.top - parentRect.top;
       canvas.style.left = `${left}px`;
       canvas.style.top = `${top}px`;
       canvas.style.width = `${width}px`;
@@ -306,49 +381,117 @@ export const TerminalPane: React.FC<TerminalPaneProps> = ({
       ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
       ctx.clearRect(0, 0, width, height);
 
-      if (kittyBitmaps.size === 0) return;
-
       const cellW = width / term.cols;
       const cellH = height / term.rows;
+      const activeTheme = XTERM_THEMES[themeRef.current] ?? XTERM_THEMES.dark;
+      const termBg = activeTheme.background ?? "#faf9f6";
+      const termFg = activeTheme.foreground ?? "#242831";
+
       ctx.imageSmoothingEnabled = true;
       ctx.imageSmoothingQuality = "high";
 
       // 1. Render Unicode Placeholder (U+10EEEE) placements (used by pi, pie, tmux passthrough)
-      const slices = scanKittyPlaceholderSlices(term, kittyScanner);
+      const { slices, orphans } = scanKittyViewportPlaceholders(term, kittyScanner);
+      const regions = [...slices, ...orphans];
+      const viewportY = term.buffer.active.viewportY;
+      const maskKey = JSON.stringify([
+        term.buffer.active.type, viewportY, termBg,
+        regions.map(({ screenCol, screenRow, spanCols, spanRows }) => [screenCol, screenRow, spanCols, spanRows]),
+      ]);
+      if (placeholderMaskKey !== maskKey || placeholderMasks.some((marker) => marker.isDisposed)) {
+        clearPlaceholderMasks();
+        placeholderMaskKey = maskKey;
+        const cursorRow = term.buffer.active.baseY + term.buffer.active.cursorY;
+        for (const region of regions) {
+          for (let row = region.screenRow; row < Math.min(term.rows, region.screenRow + region.spanRows); row++) {
+            const marker = term.registerMarker(viewportY + row - cursorRow);
+            if (!marker) continue;
+            // Hide the glyph itself: combining marks can paint outside the canvas image rectangle.
+            term.registerDecoration({
+              marker, x: region.screenCol, width: region.spanCols,
+              foregroundColor: termBg, backgroundColor: termBg, layer: "top",
+            });
+            placeholderMasks.push(marker);
+          }
+        }
+      }
       const renderedIds = new Set<number>();
       for (const slice of slices) {
-        const bmp = kittyBitmaps.get(slice.imageId);
-        if (!bmp) continue;
-        renderedIds.add(slice.imageId);
-
-        const sx = (slice.srcColStart / slice.totalCols) * bmp.width;
-        const sy = (slice.srcRowStart / slice.totalRows) * bmp.height;
-        const sw = (slice.spanCols / slice.totalCols) * bmp.width;
-        const sh = (slice.spanRows / slice.totalRows) * bmp.height;
         const dx = slice.screenCol * cellW;
         const dy = slice.screenRow * cellH;
         const dw = slice.spanCols * cellW;
         const dh = slice.spanRows * cellH;
-        ctx.drawImage(bmp, sx, sy, sw, sh, dx, dy, dw, dh);
+
+        const bmp = kittyBitmaps.get(slice.imageId);
+        if (!bmp) {
+          // Image is still decoding — paint clean opaque box so raw U+10EEEE glyphs never flash
+          ctx.fillStyle = termBg;
+          ctx.fillRect(dx, dy, dw, dh);
+          ctx.strokeStyle = "rgba(128,128,128,0.28)";
+          ctx.lineWidth = 1;
+          ctx.strokeRect(dx + 0.5, dy + 0.5, Math.max(0, dw - 1), Math.max(0, dh - 1));
+          continue;
+        }
+        renderedIds.add(slice.imageId);
+
+        const sx = (slice.srcColStart / slice.totalCols) * bmp.width;
+        const sy = (slice.srcRowStart / slice.totalRows) * bmp.height;
+        const sw = Math.min(bmp.width - sx, (slice.spanCols / slice.totalCols) * bmp.width);
+        const sh = Math.min(bmp.height - sy, (slice.spanRows / slice.totalRows) * bmp.height);
+        // Opaque fill prevents transparent PNG regions from exposing U+10EEEE glyphs beneath
+        ctx.fillStyle = termBg;
+        ctx.fillRect(dx, dy, dw, dh);
+        if (sw > 0 && sh > 0) {
+          ctx.drawImage(bmp, sx, sy, sw, sh, dx, dy, dw, dh);
+        }
+      }
+
+      // 1b. Mask orphan U+10EEEE placeholder regions whose image upload was lost/evicted
+      for (const orphan of orphans) {
+        const dx = orphan.screenCol * cellW;
+        const dy = orphan.screenRow * cellH;
+        const dw = orphan.spanCols * cellW;
+        const dh = orphan.spanRows * cellH;
+        ctx.fillStyle = termBg;
+        ctx.fillRect(dx, dy, dw, dh);
+        if (dw >= 48 && dh >= 20) {
+          ctx.strokeStyle = "rgba(128,128,128,0.32)";
+          ctx.lineWidth = 1;
+          ctx.strokeRect(dx + 0.5, dy + 0.5, Math.max(0, dw - 1), Math.max(0, dh - 1));
+          ctx.fillStyle = termFg;
+          ctx.globalAlpha = 0.55;
+          ctx.font = "11px monospace";
+          ctx.textBaseline = "middle";
+          ctx.fillText(
+            orphan.imageId !== null && decodingIds.has(orphan.imageId)
+              ? "[图片加载中…]"
+              : "[图片缓存已过期]",
+            dx + 8,
+            dy + dh / 2,
+          );
+          ctx.globalAlpha = 1;
+        }
       }
 
       // 2. Render direct `a=T` placements (non-placeholder Kitty tools)
-      const viewportY = term.buffer.active.viewportY;
-      for (const dp of directPlacements) {
-        if (renderedIds.has(dp.id)) continue;
-        const bmp = kittyBitmaps.get(dp.id);
-        if (!bmp) continue;
-        const drawCols = dp.cols ?? Math.max(1, Math.min(term.cols - dp.col, Math.ceil(bmp.width / cellW)));
-        const drawRows = dp.rows ?? Math.max(1, Math.ceil(bmp.height / cellH));
-        const screenRow = dp.absRow - viewportY;
-        if (screenRow + drawRows <= 0 || screenRow >= term.rows) continue;
-        ctx.drawImage(bmp, dp.col * cellW, screenRow * cellH, drawCols * cellW, drawRows * cellH);
+      if (kittyBitmaps.size > 0 && directPlacements.length > 0) {
+        for (const dp of directPlacements) {
+          if (renderedIds.has(dp.id)) continue;
+          const bmp = kittyBitmaps.get(dp.id);
+          if (!bmp) continue;
+          const drawCols = dp.cols ?? Math.max(1, Math.min(term.cols - dp.col, Math.ceil(bmp.width / cellW)));
+          const drawRows = dp.rows ?? Math.max(1, Math.ceil(bmp.height / cellH));
+          const screenRow = dp.absRow - viewportY;
+          if (screenRow + drawRows <= 0 || screenRow >= term.rows) continue;
+          const dx = dp.col * cellW;
+          const dy = screenRow * cellH;
+          const dw = drawCols * cellW;
+          const dh = drawRows * cellH;
+          ctx.fillStyle = termBg;
+          ctx.fillRect(dx, dy, dw, dh);
+          ctx.drawImage(bmp, dx, dy, dw, dh);
+        }
       }
-    };
-
-    const scheduleOverlayDraw = () => {
-      if (disposed || overlayRaf !== null) return;
-      overlayRaf = requestAnimationFrame(drawKittyOverlay);
     };
 
     let isParsingReplay = false;
@@ -357,7 +500,17 @@ export const TerminalPane: React.FC<TerminalPaneProps> = ({
 
       const kittyRes = kittyScanner.process(bytes);
       if (kittyRes.cleared) {
-        clearKittyBitmaps();
+        for (const [id, bmp] of kittyBitmaps) {
+          if (kittyScanner.getImage(id)) continue;
+          bmp.close();
+          kittyBitmaps.delete(id);
+          decodingIds.delete(id);
+        }
+        for (let i = directPlacements.length - 1; i >= 0; i--) {
+          if (!kittyScanner.getImage(directPlacements[i].id)) directPlacements.splice(i, 1);
+        }
+        clearPlaceholderMasks();
+        AGENT_KITTY_CACHE.delete(agentId);
         scheduleOverlayDraw();
       }
       if (!isReplay) {
@@ -365,48 +518,46 @@ export const TerminalPane: React.FC<TerminalPaneProps> = ({
           sendInput(reply);
         }
       }
-      for (const dp of kittyRes.directPlacements) {
-        directPlacements.push({
-          id: dp.id,
-          absRow: term.buffer.active.baseY + term.buffer.active.cursorY,
-          col: term.buffer.active.cursorX,
-          cols: dp.cols,
-          rows: dp.rows,
-        });
-        if (directPlacements.length > 64) directPlacements.shift();
-      }
       for (const id of kittyRes.updatedImageIds) {
-        const stored = kittyScanner.getImage(id);
-        if (!stored) continue;
-        void decodeKittyImageBitmap(stored)
-          .then((bmp) => {
-            if (!bmp) return;
-            if (disposed) {
-              bmp.close();
-              return;
-            }
-            const prev = kittyBitmaps.get(id);
-            if (prev) prev.close();
-            kittyBitmaps.set(id, bmp);
-            scheduleOverlayDraw();
-          })
-          .catch(() => {
-            // ignore corrupt/unsupported image payloads
-          });
+        decodeAndStoreBitmap(id);
+      }
+      if (kittyRes.updatedImageIds.length > 0 || kittyScanner.hasImages()) {
+        saveAgentKittyCache(agentId, kittyScanner.exportCache());
       }
 
-      if (kittyRes.cleanBytes.length === 0) return;
+      const recordDirectPlacements = () => {
+        for (const dp of kittyRes.directPlacements) {
+          directPlacements.push({
+            id: dp.id,
+            absRow: term.buffer.active.baseY + term.buffer.active.cursorY,
+            col: term.buffer.active.cursorX,
+            cols: dp.cols,
+            rows: dp.rows,
+          });
+          if (directPlacements.length > 64) directPlacements.shift();
+        }
+      };
+
+      if (kittyRes.cleanBytes.length === 0) {
+        if (kittyRes.directPlacements.length > 0) {
+          recordDirectPlacements();
+          scheduleOverlayDraw();
+        }
+        return;
+      }
       if (isReplay) {
         term.write("", () => {
           isParsingReplay = true;
         });
         term.write(kittyRes.cleanBytes, () => {
           isParsingReplay = false;
+          recordDirectPlacements();
           scheduleOverlayDraw();
         });
       } else {
         term.write(kittyRes.cleanBytes, () => {
-          if (kittyScanner.hasImages()) scheduleOverlayDraw();
+          recordDirectPlacements();
+          scheduleOverlayDraw();
         });
       }
     };
@@ -472,10 +623,10 @@ export const TerminalPane: React.FC<TerminalPaneProps> = ({
 
     const dataDisposable = term.onData(sendInput);
     const renderDisposable = term.onRender(() => {
-      if (kittyBitmaps.size > 0) scheduleOverlayDraw();
+      scheduleOverlayDraw();
     });
     const scrollDisposable = term.onScroll(() => {
-      if (kittyBitmaps.size > 0) scheduleOverlayDraw();
+      scheduleOverlayDraw();
     });
 
     const resizeObserver = new ResizeObserver(() => {
@@ -495,6 +646,7 @@ export const TerminalPane: React.FC<TerminalPaneProps> = ({
         term.reset();
         kittyScanner.reset();
         clearKittyBitmaps();
+        restoreCachedKittyImages();
         scheduleOverlayDraw();
         writeBytes(chunk.bytes, chunk.isReplay !== false);
       } else if (chunk.kind === "append") {
@@ -530,6 +682,7 @@ export const TerminalPane: React.FC<TerminalPaneProps> = ({
             term.reset();
             kittyScanner.reset();
             clearKittyBitmaps();
+            restoreCachedKittyImages();
             writeBytes(bytes, true);
           }
           requestAnimationFrame(() => {
@@ -547,6 +700,9 @@ export const TerminalPane: React.FC<TerminalPaneProps> = ({
     return () => {
       disposed = true;
       if (overlayRaf !== null) cancelAnimationFrame(overlayRaf);
+      if (kittyScanner.hasImages()) {
+        saveAgentKittyCache(agentId, kittyScanner.exportCache());
+      }
       unregister();
       resizeObserver.disconnect();
       osc52Disposable.dispose();

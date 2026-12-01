@@ -63,6 +63,112 @@ export function diacriticIndex(codePoint: number): number | undefined {
   return DIACRITIC_INDEX_MAP.get(codePoint);
 }
 
+/**
+ * Custom xterm.js Unicode provider that guarantees all 297 Kitty `rowcolumn-diacritics`
+ * have `wcwidth = 0` and `U+10EEEE` has `wcwidth = 1`.
+ *
+ * Without this, xterm.js's default UnicodeV6 table assigns `wcwidth = 1` to several
+ * Kitty diacritics (e.g. `0x487` at col 34, `0x616`, `0x617`, `0x816..0x819`), causing
+ * placeholder cells to split into 2 columns, corrupting MSB image IDs, and rendering
+ * garbled diacritics on screen.
+ */
+export function registerKittyUnicodeVersion(term: Terminal): void {
+  const unicode = (term as unknown as {
+    unicode?: {
+      activeVersion: string;
+      register: (provider: {
+        version: string;
+        wcwidth: (cp: number) => 0 | 1 | 2;
+        charProperties: (cp: number, preceding: number) => number;
+      }) => void;
+    };
+  }).unicode;
+  if (!unicode || typeof unicode.register !== "function") return;
+
+  // Access xterm's built-in active provider via internal service if available, else fallback table
+  const core = (term as unknown as {
+    _core?: {
+      unicodeService?: {
+        _providers?: Record<
+          string,
+          {
+            wcwidth: (cp: number) => 0 | 1 | 2;
+            charProperties?: (cp: number, preceding: number) => number;
+          }
+        >;
+      };
+    };
+  })._core;
+  const baseProvider =
+    core?.unicodeService?._providers?.["11"] ??
+    core?.unicodeService?._providers?.["6"] ??
+    null;
+
+  const fallbackWcwidth = (cp: number): 0 | 1 | 2 => {
+    if (cp === 0) return 0;
+    if (cp < 32 || (cp >= 0x7f && cp < 0xa0)) return 0;
+    if (
+      (cp >= 0x1100 && cp <= 0x115f) ||
+      (cp >= 0x2e80 && cp <= 0xa4cf) ||
+      (cp >= 0xac00 && cp <= 0xd7a3) ||
+      (cp >= 0xf900 && cp <= 0xfaff) ||
+      (cp >= 0xfe10 && cp <= 0xfe19) ||
+      (cp >= 0xfe30 && cp <= 0xfe6f) ||
+      (cp >= 0xff00 && cp <= 0xff60) ||
+      (cp >= 0xffe0 && cp <= 0xffe6) ||
+      (cp >= 0x1f300 && cp <= 0x1faff) ||
+      (cp >= 0x20000 && cp <= 0x3fffd)
+    ) {
+      return 2;
+    }
+    return 1;
+  };
+
+  const packProps = (width: number, shouldJoin: boolean): number =>
+    ((width & 3) << 1) | (shouldJoin ? 1 : 0);
+
+  try {
+    unicode.register({
+      version: "muxlane-kitty",
+      wcwidth(cp: number): 0 | 1 | 2 {
+        if (cp === KITTY_PLACEHOLDER_CP) return 1;
+        if (DIACRITIC_INDEX_MAP.has(cp)) return 0;
+        return baseProvider ? baseProvider.wcwidth(cp) : fallbackWcwidth(cp);
+      },
+      charProperties(cp: number, preceding: number): number {
+        if (cp === KITTY_PLACEHOLDER_CP) {
+          // width=1, shouldJoin=false -> xterm UnicodeService.createPropertyValue(0, 1, false)
+          return packProps(1, false);
+        }
+        if (DIACRITIC_INDEX_MAP.has(cp)) {
+          // Combining mark: join onto preceding non-zero-width cell and carry its width
+          // so multiple consecutive Kitty diacritics (row, col, id-MSB) all attach to the
+          // same U+10EEEE cell.
+          let width = 0;
+          let shouldJoin = preceding !== 0;
+          if (shouldJoin) {
+            const prevWidth = (preceding >> 1) & 3;
+            if (prevWidth === 0) {
+              shouldJoin = false;
+            } else {
+              width = prevWidth;
+            }
+          }
+          return packProps(width, shouldJoin);
+        }
+        if (baseProvider?.charProperties) {
+          return baseProvider.charProperties(cp, preceding);
+        }
+        const width = fallbackWcwidth(cp);
+        return packProps(width, false);
+      },
+    });
+    unicode.activeVersion = "muxlane-kitty";
+  } catch {
+    // ignore if xterm version lacks custom unicode provider support
+  }
+}
+
 export interface StoredKittyImage {
   id: number;
   /** 24 = RGB, 32 = RGBA, 100 = PNG/encoded image */
@@ -103,16 +209,14 @@ interface PendingKittyImage {
 const MAX_KITTY_B64_BYTES = 32 * 1024 * 1024; // 32 MiB safety cap per image
 const MAX_STORED_IMAGES = 64;
 
-type ScanState = "normal" | "esc" | "apc" | "apc_esc" | "apc_interleaved";
+type ScanState = "normal" | "esc" | "apc" | "apc_esc" | "apc_interleaved" | "apc_interleaved_charset";
 
 function decodeBase64ToUint8Array(b64: string): Uint8Array | null {
   const clean = b64.replace(/[\r\n\t ]+/g, "");
   if (!clean) return new Uint8Array(0);
-  const rem = clean.length % 4;
-  if (rem === 1) return null;
-  const padded = rem === 0 ? clean : clean + "=".repeat(4 - rem);
   try {
-    const bin = atob(padded);
+    // Padded segments must decode separately or their partial Base64 groups get joined.
+    const bin = clean.split(/=+/).map((segment) => atob(segment)).join("");
     const out = new Uint8Array(bin.length);
     for (let i = 0; i < bin.length; i++) {
       out[i] = bin.charCodeAt(i);
@@ -160,6 +264,41 @@ export class KittyGraphicsScanner {
 
   hasImages(): boolean {
     return this.images.size > 0;
+  }
+
+  exportCache(): {
+    images: Array<[number, StoredKittyImage]>;
+    placements: Array<[number, { cols: number; rows: number }]>;
+    lastPlacementId: number | null;
+  } {
+    return {
+      images: Array.from(this.images.entries()),
+      placements: Array.from(this.placements.entries()),
+      lastPlacementId: this.lastPlacementId,
+    };
+  }
+
+  importCache(cache: {
+    images: Array<[number, StoredKittyImage]>;
+    placements: Array<[number, { cols: number; rows: number }]>;
+    lastPlacementId: number | null;
+  }): number[] {
+    const ids: number[] = [];
+    for (const [id, img] of cache.images) {
+      if (!this.images.has(id)) {
+        this.images.set(id, img);
+        ids.push(id);
+      }
+    }
+    for (const [id, placement] of cache.placements) {
+      if (!this.placements.has(id)) {
+        this.placements.set(id, placement);
+      }
+    }
+    if (this.lastPlacementId === null && cache.lastPlacementId !== null) {
+      this.lastPlacementId = cache.lastPlacementId;
+    }
+    return ids;
   }
 
   process(input: Uint8Array): KittyProcessResult {
@@ -212,10 +351,30 @@ export class KittyGraphicsScanner {
             this.interleavedKind = b;
             this.interleaveBuf = [0x1b, b];
             this.state = "apc_interleaved";
+          } else if (b === 0x28 || b === 0x29 || b === 0x2a || b === 0x2b) {
+            // Interleaved 3-byte charset designator (e.g. ESC ( B) emitted by tmux
+            this.interleaveBuf = [0x1b, b];
+            this.state = "apc_interleaved_charset";
+          } else if (
+            b === 0x37 || // '7' DECSC
+            b === 0x38 || // '8' DECRC
+            b === 0x3d || // '=' DECKPAM
+            b === 0x3e || // '>' DECKPNM
+            b === 0x44 || // 'D' IND
+            b === 0x45 || // 'E' NEL
+            b === 0x4d // 'M' RI
+          ) {
+            out.push(0x1b, b);
+            this.state = "apc";
           } else {
             this.apcBuf.push(0x1b, b);
             this.state = "apc";
           }
+          break;
+        case "apc_interleaved_charset":
+          out.push(this.interleaveBuf[0], this.interleaveBuf[1], b);
+          this.interleaveBuf = [];
+          this.state = "apc";
           break;
         case "apc_interleaved": {
           this.interleaveBuf.push(b);
@@ -455,16 +614,28 @@ interface PlaceholderCell {
   screenCol: number;
 }
 
+export interface KittyOrphanPlaceholder {
+  imageId: number | null;
+  screenCol: number;
+  screenRow: number;
+  spanCols: number;
+  spanRows: number;
+}
+
+export interface KittyViewportScan {
+  slices: KittyDrawSlice[];
+  orphans: KittyOrphanPlaceholder[];
+}
+
 /**
  * Scan the visible viewport of an xterm.js Terminal for Kitty Unicode Placeholder (`U+10EEEE`)
- * cells and group them into contiguous image draw slices.
+ * cells, grouping them into matched image draw slices plus any unmatched orphan placeholder
+ * bounding boxes (so the overlay can cleanly mask them instead of exposing raw tofu/diacritics).
  */
-export function scanKittyPlaceholderSlices(
+export function scanKittyViewportPlaceholders(
   term: Terminal,
   scanner: KittyGraphicsScanner,
-): KittyDrawSlice[] {
-  if (!scanner.hasImages()) return [];
-
+): KittyViewportScan {
   const buf = term.buffer.active;
   const startRow = buf.viewportY;
   const rows = term.rows;
@@ -473,6 +644,22 @@ export function scanKittyPlaceholderSlices(
   const reusableCell = buf.getNullCell();
 
   const byImage = new Map<number, PlaceholderCell[]>();
+  const orphanByKey = new Map<
+    string,
+    { imageId: number | null; minR: number; maxR: number; minC: number; maxC: number }
+  >();
+
+  const recordOrphan = (key: string, imageId: number | null, r: number, c: number) => {
+    const existing = orphanByKey.get(key);
+    if (existing) {
+      if (r < existing.minR) existing.minR = r;
+      if (r > existing.maxR) existing.maxR = r;
+      if (c < existing.minC) existing.minC = c;
+      if (c > existing.maxC) existing.maxC = c;
+    } else {
+      orphanByKey.set(key, { imageId, minR: r, maxR: r, minC: c, maxC: c });
+    }
+  };
 
   for (let r = 0; r < rows; r++) {
     const line = buf.getLine(startRow + r);
@@ -532,6 +719,7 @@ export function scanKittyPlaceholderSlices(
           fgKey = -2;
         } else {
           prev = null;
+          recordOrphan("unknown", null, r, c);
           continue;
         }
       }
@@ -554,6 +742,7 @@ export function scanKittyPlaceholderSlices(
         colD !== undefined ? colD : sameImage && prevCell ? prevCell.imgCol + 1 : undefined;
       if (imgRow === undefined || imgCol === undefined) {
         prev = null;
+        recordOrphan(`fg:${fgKey}`, null, r, c);
         continue;
       }
       const msb: number = msbD !== undefined ? msbD : sameImage && prevCell ? prevCell.msb : 0;
@@ -578,7 +767,7 @@ export function scanKittyPlaceholderSlices(
 
   const slices: KittyDrawSlice[] = [];
   for (const [imageId, cells] of byImage) {
-    if (!scanner.getImage(imageId) || cells.length === 0) continue;
+    if (cells.length === 0) continue;
 
     let minScreenRow = Infinity;
     let maxScreenRow = -1;
@@ -600,6 +789,12 @@ export function scanKittyPlaceholderSlices(
       if (cell.imgCol > maxImgCol) maxImgCol = cell.imgCol;
     }
 
+    if (!scanner.getImage(imageId)) {
+      recordOrphan(`id:${imageId}`, imageId, minScreenRow, minScreenCol);
+      recordOrphan(`id:${imageId}`, imageId, maxScreenRow, maxScreenCol);
+      continue;
+    }
+
     const placement = scanner.getPlacementSize(imageId);
     const totalCols = Math.max(placement?.cols ?? 0, maxImgCol + 1, 1);
     const totalRows = Math.max(placement?.rows ?? 0, maxImgRow + 1, 1);
@@ -617,7 +812,59 @@ export function scanKittyPlaceholderSlices(
     });
   }
 
-  return slices;
+  const orphans: KittyOrphanPlaceholder[] = [];
+  for (const box of orphanByKey.values()) {
+    orphans.push({
+      imageId: box.imageId,
+      screenCol: box.minC,
+      screenRow: box.minR,
+      spanCols: box.maxC - box.minC + 1,
+      spanRows: box.maxR - box.minR + 1,
+    });
+  }
+
+  return { slices, orphans };
+}
+
+/**
+ * Scan the visible viewport of an xterm.js Terminal for Kitty Unicode Placeholder (`U+10EEEE`)
+ * cells and group them into contiguous image draw slices.
+ */
+export function scanKittyPlaceholderSlices(
+  term: Terminal,
+  scanner: KittyGraphicsScanner,
+): KittyDrawSlice[] {
+  if (!scanner.hasImages()) return [];
+  return scanKittyViewportPlaceholders(term, scanner).slices;
+}
+
+export function sniffEncodedImageMime(bytes: Uint8Array): string {
+  if (bytes.length >= 8 && bytes[0] === 0x89 && bytes[1] === 0x50 && bytes[2] === 0x4e && bytes[3] === 0x47) {
+    return "image/png";
+  }
+  if (bytes.length >= 3 && bytes[0] === 0xff && bytes[1] === 0xd8 && bytes[2] === 0xff) {
+    return "image/jpeg";
+  }
+  if (bytes.length >= 6 && bytes[0] === 0x47 && bytes[1] === 0x49 && bytes[2] === 0x46 && bytes[3] === 0x38) {
+    return "image/gif";
+  }
+  if (
+    bytes.length >= 12 &&
+    bytes[0] === 0x52 &&
+    bytes[1] === 0x49 &&
+    bytes[2] === 0x46 &&
+    bytes[3] === 0x46 &&
+    bytes[8] === 0x57 &&
+    bytes[9] === 0x45 &&
+    bytes[10] === 0x42 &&
+    bytes[11] === 0x50
+  ) {
+    return "image/webp";
+  }
+  if (bytes.length >= 2 && bytes[0] === 0x42 && bytes[1] === 0x4d) {
+    return "image/bmp";
+  }
+  return "image/png";
 }
 
 async function inflateZlib(bytes: Uint8Array): Promise<Uint8Array> {
@@ -658,7 +905,8 @@ export async function decodeKittyImageBitmap(stored: StoredKittyImage): Promise<
   if (stored.format === 100) {
     const copy = new Uint8Array(bytes.byteLength);
     copy.set(bytes);
-    const blob = new Blob([copy], { type: "image/png" });
+    const mime = sniffEncodedImageMime(copy);
+    const blob = new Blob([copy], { type: mime });
     return await createImageBitmap(blob);
   }
 

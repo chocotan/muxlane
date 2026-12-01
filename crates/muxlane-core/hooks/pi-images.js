@@ -123,7 +123,7 @@ export function registerInlineImages(pi, deps = {}) {
   const env = deps.env ?? process.env
   if (!kittyEnabled(env) || typeof pi?.registerEntryRenderer !== "function") return
   const write = deps.write ?? ((s) => process.stdout.write(s))
-  let nextId = (deps.seed ?? (Date.now() & 0x7fffffff)) || 1
+  let nextId = (deps.seed ?? ((Date.now() & 0x00ffffff) || 1)) & 0x00ffffff || 1
   const images = new Map() // logicalId -> { base64, columns, rows, terminalId, uploaded, placed }
   const seen = new Set() // 已经产出过 entry 的 (message, blockIndex)
 
@@ -133,7 +133,7 @@ export function registerInlineImages(pi, deps = {}) {
       const buf = Buffer.from(entry.data, "base64")
       const { w, h } = imageDimensions(buf)
       const { columns, rows } = kittyGeometry(w, h)
-      nextId = (nextId + 1) >>> 0 || 1
+      nextId = ((nextId + 1) & 0x00ffffff) || 1
       img = { base64: entry.data, columns, rows, terminalId: nextId, uploaded: false, placed: false }
       images.set(entry.logicalId, img)
     }
@@ -162,7 +162,11 @@ export function registerInlineImages(pi, deps = {}) {
           return [`[image] ${error instanceof Error ? error.message : String(error)}`]
         }
       },
-      invalidate() {},
+      invalidate() {
+        // A full redraw may follow a terminal reconnect whose image cache is empty.
+        const img = images.get(data.logicalId)
+        if (img) { img.uploaded = false; img.placed = false }
+      },
     }
   })
 

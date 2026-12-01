@@ -122,6 +122,9 @@ struct Shared {
     /// tmux 只在客户端 attach 时发一次，之后早被回放环挤掉；后加入的
     /// 订阅者（远端日志刷新、lag resync）因此会退化成 X10 鼠标、丢掉粘贴模式。
     input_modes: std::sync::Mutex<InputModes>,
+    /// 读线程缓存的 Kitty 图片与虚拟占位，避免回放环滚动或 resync 截断 64KB 后
+    /// 屏幕上只剩 U+10EEEE 占位符变成乱码。
+    kitty_cache: std::sync::Mutex<crate::kitty_graphics::KittyGraphicsScanner>,
 }
 
 /// PTY 流里出现过的输入模式。回放只有屏幕内容，这些 DECSET 得随回放补上。
@@ -347,6 +350,7 @@ impl PtySession {
             last_output_ms: AtomicU64::new(0),
             alt_screen: AtomicBool::new(initial_alt_screen),
             input_modes: std::sync::Mutex::new(InputModes::default()),
+            kitty_cache: std::sync::Mutex::new(crate::kitty_graphics::KittyGraphicsScanner::new()),
         });
 
         let session = Arc::new(PtySession {
@@ -395,6 +399,9 @@ impl PtySession {
                                 if let Ok(mut modes) = shared_ref.input_modes.lock() {
                                     *modes = scan_input_modes(*modes, &bytes);
                                 }
+                                if let Ok(mut kitty) = shared_ref.kitty_cache.lock() {
+                                    kitty.observe(&bytes);
+                                }
                                 if let Ok(mut r) = shared_ref.replay.lock() {
                                     r.push(&bytes[..]);
                                 }
@@ -418,19 +425,31 @@ impl PtySession {
         Ok(session)
     }
 
-    /// 回放前补上读线程记下的输入模式：回放环里早没有这些 DECSET 了。
-    fn with_input_modes(&self, snapshot: bytes::Bytes) -> bytes::Bytes {
-        let prefix = self
+    /// 回放前补上读线程记下的输入模式与可选 Kitty 图片缓存：
+    /// 回放环滚动或 resync 截断后，屏幕占位符仍需要对应的图片像素才能正常渲染。
+    fn with_replay_prefixes(&self, snapshot: bytes::Bytes, include_kitty: bool) -> bytes::Bytes {
+        let mode_prefix = self
             .shared
             .input_modes
             .lock()
             .map(|modes| modes.prefix())
             .unwrap_or_default();
-        if prefix.is_empty() {
+        let kitty_prefix = if include_kitty {
+            self.shared
+                .kitty_cache
+                .lock()
+                .map(|kitty| kitty.replay_prefix())
+                .unwrap_or_default()
+        } else {
+            Vec::new()
+        };
+        if mode_prefix.is_empty() && kitty_prefix.is_empty() {
             return snapshot;
         }
-        let mut out = bytes::BytesMut::with_capacity(prefix.len() + snapshot.len());
-        out.extend_from_slice(&prefix);
+        let mut out =
+            bytes::BytesMut::with_capacity(mode_prefix.len() + kitty_prefix.len() + snapshot.len());
+        out.extend_from_slice(&mode_prefix);
+        out.extend_from_slice(&kitty_prefix);
         out.extend_from_slice(&snapshot);
         out.freeze()
     }
@@ -446,7 +465,7 @@ impl PtySession {
             .lock()
             .map(|r| r.snapshot())
             .unwrap_or_default();
-        (self.with_input_modes(snap), rx)
+        (self.with_replay_prefixes(snap, true), rx)
     }
 
     pub fn replay_snapshot(&self) -> bytes::Bytes {
@@ -456,13 +475,19 @@ impl PtySession {
             .lock()
             .map(|r| r.snapshot())
             .unwrap_or_default();
-        self.with_input_modes(snap)
+        self.with_replay_prefixes(snap, true)
     }
 
     /// Tail used when a remote subscriber must rebuild its screen. One screen is
     /// all a viewer needs; older output only costs bandwidth on every open.
     pub fn resync_snapshot(&self) -> bytes::Bytes {
-        self.replay_tail(64 * 1024)
+        let tail = self
+            .shared
+            .replay
+            .lock()
+            .map(|r| r.tail(64 * 1024))
+            .unwrap_or_default();
+        self.with_replay_prefixes(tail, true)
     }
 
     /// 回放尾部 n 字节：锁内只拷尾部，供屏幕采样等热路径使用
@@ -473,7 +498,7 @@ impl PtySession {
             .lock()
             .map(|r| r.tail(n))
             .unwrap_or_default();
-        self.with_input_modes(tail)
+        self.with_replay_prefixes(tail, false)
     }
 
     /// 回放快照的 base64（wire 协议直发）

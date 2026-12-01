@@ -60,6 +60,58 @@ mod tests {
     }
 
     #[test]
+    fn generated_pi_extension_retransmits_images_after_invalidation() {
+        if std::process::Command::new("node")
+            .arg("--version")
+            .output()
+            .is_err()
+        {
+            return;
+        }
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(dir.path().join("muxlane.mjs"), PI_EXTENSION).unwrap();
+        let runner = dir.path().join("runner.mjs");
+        std::fs::write(
+            &runner,
+            r#"import assert from "node:assert/strict"
+import { registerInlineImages } from "./muxlane.mjs"
+const writes = []
+let renderer
+registerInlineImages({
+  registerEntryRenderer(type, fn) { renderer = fn },
+  on() {},
+}, {
+  env: { MUXLANE_KITTY_GRAPHICS: "1", TMUX: "test" },
+  seed: 0x7f123456,
+  write: s => writes.push(s),
+})
+const component = renderer({ data: { logicalId: "test-image", data: "ZmFrZQ==" } })
+const first = component.render(80)
+assert.equal(writes.length, 2)
+const id = Number(writes[0].match(/i=(\d+)/)[1])
+assert.ok(id > 0 && id <= 0xffffff)
+assert.deepEqual(component.render(80), first)
+assert.equal(writes.length, 2, "ordinary renders must not retransmit")
+component.invalidate()
+assert.deepEqual(component.render(80), first)
+assert.equal(writes.length, 4, "full redraw must restore image bytes and placement")
+assert.equal(writes[2], writes[0])
+assert.equal(writes[3], writes[1])
+"#,
+        )
+        .unwrap();
+        let output = std::process::Command::new("node")
+            .arg(&runner)
+            .output()
+            .unwrap();
+        assert!(
+            output.status.success(),
+            "{}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+    }
+
+    #[test]
     fn generated_pi_extension_reports_parent_lifecycle() {
         if std::process::Command::new("node")
             .arg("--version")
