@@ -1,4 +1,4 @@
-import React, { useEffect, useMemo, useRef, useState } from "react";
+import React, { useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
 import {
   AlertTriangle,
   ArrowDown,
@@ -263,7 +263,7 @@ const ToolCallRow: React.FC<{
   entry: Extract<TimelineEntry, { type: "tool_call" }>;
   onPreviewImage?: (att: ChatAttachment) => void;
 }> = ({ entry, onPreviewImage }) => {
-  const [expanded, setExpanded] = useState(Boolean(entry.is_error));
+  const [expanded, setExpanded] = useState(entry.kind === "write" || Boolean(entry.is_error));
   const [showFullOutput, setShowFullOutput] = useState(false);
 
   const summary = useMemo(() => summarizeToolInput(entry), [entry]);
@@ -295,6 +295,7 @@ const ToolCallRow: React.FC<{
       <button
         type="button"
         onClick={() => hasDetail && setExpanded((v) => !v)}
+        aria-expanded={hasDetail ? expanded : undefined}
         className={`group/tool -mx-1.5 flex min-h-[24px] w-[calc(100%+0.75rem)] items-center justify-between gap-3 px-1.5 py-[2px] text-left leading-[18px] transition-colors select-none ${
           hasDetail ? "hover:bg-hover/70 cursor-pointer" : "cursor-default"
         }`}
@@ -924,13 +925,13 @@ export const ChatPane: React.FC<ChatPaneProps> = ({
     return `${last.id}:${entries.length}`;
   }, [entries]);
 
-  useEffect(() => {
+  useLayoutEffect(() => {
     if (!atBottom) return;
     const el = scrollRef.current;
     if (el) {
       el.scrollTop = el.scrollHeight;
     }
-  }, [atBottom, displayItems.length, lastEntryFingerprint]);
+  }, [atBottom, displayItems.length, lastEntryFingerprint, meta.is_streaming, meta.queued_messages?.length]);
 
   const handleScroll = () => {
     const el = scrollRef.current;
@@ -944,6 +945,13 @@ export const ChatPane: React.FC<ChatPaneProps> = ({
     if (!el) return;
     el.scrollTo({ top: el.scrollHeight, behavior: "smooth" });
     setAtBottom(true);
+  };
+
+  const handleSend: ChatPaneProps["onSend"] = (text, attachments, behavior) => {
+    setAtBottom(true);
+    const el = scrollRef.current;
+    if (el) el.scrollTop = el.scrollHeight;
+    return onSend(text, attachments, behavior);
   };
 
   const lastEntry = entries[entries.length - 1];
@@ -969,7 +977,7 @@ export const ChatPane: React.FC<ChatPaneProps> = ({
       {/* dsh-style Top Header Actions for Subagents & Background Jobs */}
       <ChatSessionHeaderActions
         meta={meta}
-        onRunCommand={(cmd) => void onSend(cmd, [])}
+        onRunCommand={(cmd) => void handleSend(cmd, [])}
       />
 
       {/* Scroll Viewport Wrapper */}
@@ -1243,7 +1251,7 @@ export const ChatPane: React.FC<ChatPaneProps> = ({
       {/* DeepSeek Harness-style Pie Goal / Tasks / Subagents / Background Jobs Dock */}
       <ChatSessionDock
         meta={meta}
-        onRunCommand={(cmd) => void onSend(cmd, [])}
+        onRunCommand={(cmd) => void handleSend(cmd, [])}
       />
 
       {/* Docked Composer */}
@@ -1252,7 +1260,7 @@ export const ChatPane: React.FC<ChatPaneProps> = ({
         fallbackStats={fallbackStats}
         draft={draft}
         onDraftChange={setDraft}
-        onSend={onSend}
+        onSend={handleSend}
         onAbort={onAbort}
         onConfigure={onConfigure}
       />

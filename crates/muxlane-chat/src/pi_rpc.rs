@@ -423,6 +423,7 @@ impl PiRpcTranslator {
     }
 
     pub fn record_outgoing_prompt(&mut self, text: &str, attachments: &[ChatAttachment]) {
+        self.active_msg_started_at = Some(Instant::now());
         self.turn_seq += 1;
         let id = format!("user-{}", ulid::Ulid::new());
         let trimmed = text.trim().to_string();
@@ -533,6 +534,7 @@ impl PiRpcTranslator {
                 });
             }
             "turn_start" => {
+                self.active_msg_started_at.get_or_insert_with(Instant::now);
                 if self.active_turn_id.is_none() {
                     self.turn_seq += 1;
                     self.active_turn_id = Some(format!("pi-turn-{}", self.turn_seq));
@@ -985,7 +987,7 @@ impl PiRpcTranslator {
         if role == "assistant" {
             self.msg_seq += 1;
             self.active_msg_id = Some(format!("pi-msg-{}", self.msg_seq));
-            self.active_msg_started_at = Some(Instant::now());
+            self.active_msg_started_at.get_or_insert_with(Instant::now);
             self.active_msg_first_token_ms = None;
             self.last_text_entry_id = None;
             self.active_blocks.clear();
@@ -2144,6 +2146,107 @@ fn sort_background_jobs(jobs: &mut [BackgroundJob]) {
 mod tests {
     use super::*;
     use muxlane_core::chat::ChatTimelineState;
+
+    #[test]
+    fn pi_rpc_usage_includes_waiting_before_message_start() {
+        for outgoing_prompt in [false, true] {
+            let (tx, mut rx) = mpsc::unbounded_channel();
+            let mut tr = PiRpcTranslator::new("pi-timing", ChatSessionMeta::default(), tx);
+            if outgoing_prompt {
+                tr.record_outgoing_prompt("Hello", &[]);
+            } else {
+                tr.handle_record(json!({"type":"turn_start"}));
+            }
+            let started = tr.active_msg_started_at.expect("request timer started")
+                - std::time::Duration::from_secs(2);
+            tr.active_msg_started_at = Some(started);
+            tr.handle_record(json!({"type":"agent_start"}));
+            tr.handle_record(json!({"type":"turn_start"}));
+            tr.handle_record(json!({"type":"message_start","message":{"role":"assistant"}}));
+            assert_eq!(tr.active_msg_started_at, Some(started));
+            tr.handle_record(json!({
+                "type":"message_update",
+                "assistantMessageEvent":{"type":"text_delta","contentIndex":0,"delta":"Hello"}
+            }));
+            tr.handle_record(json!({
+                "type":"message_end",
+                "message":{"role":"assistant","usage":{"output":20}}
+            }));
+
+            let mut state = ChatTimelineState::default();
+            while let Ok(event) = rx.try_recv() {
+                if let DriverEvent::Delta(op) = event {
+                    state.apply_op(op);
+                }
+            }
+            let usage = state
+                .entries
+                .iter()
+                .find_map(|entry| match entry {
+                    TimelineEntry::AssistantText { usage, .. } => usage.as_deref(),
+                    _ => None,
+                })
+                .expect("assistant usage");
+            assert!(usage.duration_ms.unwrap() >= 2000);
+            assert!(usage.ttft_ms.unwrap() >= 2000);
+            assert_eq!(tr.session_stats.llm_ms, usage.duration_ms.unwrap());
+            assert!(tr.active_msg_started_at.is_none());
+
+            // The next request gets a fresh clock after tools or queued prompts.
+            let next_request = Instant::now();
+            tr.handle_record(json!({"type":"turn_start"}));
+            assert!(tr.active_msg_started_at.unwrap() >= next_request);
+        }
+    }
+
+    #[test]
+    fn pi_rpc_write_details_survive_tool_end_without_arguments() {
+        for path_key in ["path", "file_path", "filePath"] {
+            for content in ["hello\n", ""] {
+                for from_message in [false, true] {
+                    let (tx, mut rx) = mpsc::unbounded_channel();
+                    let mut tr = PiRpcTranslator::new("pi-write", ChatSessionMeta::default(), tx);
+                    let mut args = json!({"content":content});
+                    args[path_key] = json!("example.txt");
+                    if from_message {
+                        tr.handle_record(json!({
+                            "type":"message_end",
+                            "message":{"role":"assistant","content":[{
+                                "type":"toolCall","id":"write-1","name":"write","arguments":args
+                            }]}
+                        }));
+                        tr.handle_record(json!({
+                            "type":"tool_execution_start","toolCallId":"write-1","toolName":"write"
+                        }));
+                    } else {
+                        tr.handle_record(json!({
+                            "type":"tool_execution_start","toolCallId":"write-1","toolName":"write","args":args
+                        }));
+                    }
+                    tr.handle_record(json!({
+                        "type":"tool_execution_end","toolCallId":"write-1","toolName":"write",
+                        "result":{"content":[{"type":"text","text":"Successfully wrote to example.txt"}]},
+                        "isError":false
+                    }));
+                    let mut tool_entries = 0;
+                    while let Ok(event) = rx.try_recv() {
+                        if let DriverEvent::Delta(ChatDeltaOp::UpsertEntry {
+                            entry: TimelineEntry::ToolCall { input, diff, .. },
+                        }) = event
+                        {
+                            assert_eq!(input, args);
+                            let diff = diff.expect("write details at start and completion");
+                            assert_eq!(diff.path.as_deref(), Some("example.txt"));
+                            assert_eq!(diff.old_text, "");
+                            assert_eq!(diff.new_text, content);
+                            tool_entries += 1;
+                        }
+                    }
+                    assert_eq!(tool_entries, 2);
+                }
+            }
+        }
+    }
 
     #[test]
     fn pi_rpc_translator_handles_streaming_tools_and_extension_ui() {

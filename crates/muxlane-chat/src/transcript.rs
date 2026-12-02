@@ -434,7 +434,17 @@ impl PiTranscriptParserState {
                                 meta_changed = true;
                             }
                         }
-                        let msg_usage = message.get("usage").and_then(parse_pi_usage);
+                        let mut msg_usage = message.get("usage").and_then(parse_pi_usage);
+                        if let Some(usage) = &mut msg_usage {
+                            // Pi stamps the message before requesting and the record when persisting message_end.
+                            usage.duration_ms = message
+                                .get("timestamp")
+                                .and_then(Value::as_u64)
+                                .filter(|start| *start > 0)
+                                .and_then(|start| {
+                                    parse_timestamp_ms(record.get("timestamp")).checked_sub(start)
+                                });
+                        }
                         let mut has_tool_call = false;
                         if let Some(parts) = message.get("content").and_then(|v| v.as_array()) {
                             let last_text_idx = parts
@@ -868,7 +878,21 @@ pub fn parse_pi_session_file(path: &Path) -> anyhow::Result<(ChatSessionMeta, Ve
 }
 
 fn parse_timestamp_ms(val: Option<&Value>) -> u64 {
-    val.and_then(|v| v.as_u64()).unwrap_or(0)
+    fn parse(val: &Value) -> Option<u64> {
+        if let Some(ms) = val.as_u64() {
+            return Some(ms);
+        }
+        let s = val.as_str()?;
+        // Pi's persisted timestamps use Date.toISOString(): YYYY-MM-DDTHH:mm:ss.sssZ.
+        if !s.is_ascii() || s.len() != 24 || &s[19..20] != "." || &s[23..] != "Z" {
+            return None;
+        }
+        let date = s[..19].replace(':', "-");
+        let seconds = parse_session_filename_unix_secs(Path::new(&date))?;
+        let millis: u64 = s[20..23].parse().ok()?;
+        seconds.checked_mul(1000)?.checked_add(millis)
+    }
+    val.and_then(parse).unwrap_or(0)
 }
 
 pub(crate) fn extract_message_text(message: &Value) -> String {
@@ -1013,6 +1037,95 @@ pub(crate) fn infer_tool_diff(name: &str, input: &Value) -> Option<ToolDiff> {
 mod tests {
     use super::*;
     use std::io::Write;
+
+    #[test]
+    fn restores_complete_pi_request_durations_and_write_details() {
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join("timing.jsonl");
+        let records = [
+            serde_json::json!({
+                "type":"message","id":"a1","timestamp":"2026-11-23T00:00:07.250Z",
+                "message":{
+                    "role":"assistant","timestamp":1795392001000_u64,"usage":{"output":30},
+                    "content":[{"type":"text","text":"Writing"},
+                        {"type":"toolCall","id":"w1","name":"write","arguments":{"path":"empty.txt","content":""}}]
+                }
+            }),
+            serde_json::json!({
+                "type":"message","id":"r1","timestamp":"2026-11-23T00:00:09.000Z",
+                "message":{"role":"toolResult","toolCallId":"w1","content":"Wrote empty.txt"}
+            }),
+            serde_json::json!({
+                "type":"message","id":"a2","timestamp":"2026-11-23T00:00:13.000Z",
+                "message":{
+                    "role":"assistant","timestamp":1795392009000_u64,"usage":{"output":20},
+                    "content":[{"type":"text","text":"Done"}]
+                }
+            }),
+        ];
+        let jsonl = records
+            .iter()
+            .map(Value::to_string)
+            .collect::<Vec<_>>()
+            .join("\n")
+            + "\n";
+        std::fs::write(&file, jsonl).unwrap();
+        let (_, entries) = parse_pi_session_file(&file).unwrap();
+        let mut watcher = IncrementalPiTranscript::new(file);
+        let poll = watcher.poll_deltas().unwrap();
+        for entries in [&entries, &poll.upserted_entries] {
+            let durations: Vec<_> = entries
+                .iter()
+                .filter_map(|entry| match entry {
+                    TimelineEntry::AssistantText { usage, .. } => {
+                        usage.as_deref().map(|u| u.duration_ms)
+                    }
+                    _ => None,
+                })
+                .collect();
+            assert_eq!(durations, vec![Some(6250), Some(4000)]);
+            for entry in entries {
+                if let TimelineEntry::ToolCall { input, diff, .. } = entry {
+                    assert_eq!(input["content"], "");
+                    let diff = diff.as_deref().expect("empty write retains details");
+                    assert_eq!(diff.path.as_deref(), Some("empty.txt"));
+                    assert_eq!(diff.new_text, "");
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn pi_request_duration_requires_both_valid_timestamps() {
+        for (start, end, expected) in [
+            (serde_json::json!(1000), serde_json::json!(3000), Some(2000)),
+            (Value::Null, serde_json::json!(3000), None),
+            (serde_json::json!(1000), Value::Null, None),
+            (serde_json::json!(3000), serde_json::json!(1000), None),
+            (serde_json::json!(0), serde_json::json!(3000), None),
+            (serde_json::json!(1000), serde_json::json!("invalid"), None),
+        ] {
+            let mut parser = PiTranscriptParserState::new(Path::new("test.jsonl"));
+            let (_, entries, _) = parser.parse_record(&serde_json::json!({
+                "type":"message","id":"a1","timestamp":end,
+                "message":{"role":"assistant","timestamp":start,"usage":{"output":1},"content":"Done"}
+            }), false);
+            match &entries[0] {
+                TimelineEntry::AssistantText { usage, .. } => {
+                    assert_eq!(usage.as_deref().unwrap().duration_ms, expected);
+                }
+                other => panic!("expected assistant text, got {other:?}"),
+            }
+        }
+        assert_eq!(
+            parse_timestamp_ms(Some(&serde_json::json!("2026-11-23T00:00:07.250Z"))),
+            1795392007250
+        );
+        assert_eq!(
+            parse_timestamp_ms(Some(&serde_json::json!("2026-11-23T00:00:07.éZ"))),
+            0
+        );
+    }
 
     #[test]
     fn encodes_pi_session_dir_consistently() {

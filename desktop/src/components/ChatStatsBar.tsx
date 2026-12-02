@@ -78,8 +78,8 @@ export const MessageUsageFooter: React.FC<{
             className="inline-flex items-center gap-1 text-ink-muted"
             title={
               usage.ttft_ms != null
-                ? `总耗时 ${formatDurationMs(usage.duration_ms!)} · 首字 ${formatDurationMs(usage.ttft_ms)}`
-                : `总耗时 ${formatDurationMs(usage.duration_ms!)}`
+                ? `请求发起至结束 ${formatDurationMs(usage.duration_ms!)} · 首字 ${formatDurationMs(usage.ttft_ms)}`
+                : `请求发起至结束 ${formatDurationMs(usage.duration_ms!)}`
             }
           >
             <Clock className="h-2.5 w-2.5 text-ink-faint" />
