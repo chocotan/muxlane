@@ -11,8 +11,11 @@ import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.focusable
+import androidx.compose.foundation.gestures.awaitEachGesture
+import androidx.compose.foundation.gestures.awaitFirstDown
+import androidx.compose.foundation.gestures.awaitVerticalTouchSlopOrCancellation
 import androidx.compose.foundation.gestures.detectTransformGestures
-import androidx.compose.foundation.gestures.detectVerticalDragGestures
+import androidx.compose.foundation.gestures.verticalDrag
 import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.interaction.MutableInteractionSource
 import androidx.compose.foundation.layout.Arrangement
@@ -77,6 +80,7 @@ import androidx.compose.ui.graphics.nativeCanvas
 import androidx.compose.ui.graphics.toArgb
 import androidx.compose.ui.hapticfeedback.HapticFeedbackType
 import androidx.compose.ui.input.pointer.pointerInput
+import androidx.compose.ui.input.pointer.positionChange
 import androidx.compose.ui.layout.onSizeChanged
 import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.platform.LocalHapticFeedback
@@ -282,7 +286,7 @@ private fun TerminalCanvas(
     scrollRows: Int,
     startRow: Int,
     suppressResize: Boolean,
-    onScroll: (Int) -> Unit,
+    onScroll: (Int, Int, Int) -> Unit,
     onPinchScale: (Float) -> Unit,
     onResize: (Int, Int) -> Unit,
     modifier: Modifier,
@@ -328,18 +332,29 @@ private fun TerminalCanvas(
                     }
                 }
             }
-            .pointerInput(cellH) {
-                var remainder = 0f
-                detectVerticalDragGestures(
-                    onDragStart = { remainder = 0f },
-                    onDragEnd = { remainder = 0f },
-                    onDragCancel = { remainder = 0f },
-                ) { _, amount ->
-                    remainder += amount
-                    val rows = (remainder / cellH).toInt()
-                    if (rows != 0) {
-                        currentOnScroll(rows)
-                        remainder -= rows * cellH
+            .pointerInput(cellW, cellH) {
+                awaitEachGesture {
+                    val down = awaitFirstDown(requireUnconsumed = false)
+                    // Keep the gesture in its original CLI pane even when the finger crosses a footer.
+                    val (col, row) = terminalCellAt(down.position, cellW, cellH, terminal.cols, terminal.rows)
+                    var remainder = 0f
+                    fun scroll(amount: Float) {
+                        remainder += amount
+                        val rows = (remainder / cellH).toInt()
+                        if (rows != 0) {
+                            currentOnScroll(rows, col, row)
+                            remainder -= rows * cellH
+                        }
+                    }
+                    val drag = awaitVerticalTouchSlopOrCancellation(down.id) { change, overSlop ->
+                        change.consume()
+                        scroll(overSlop)
+                    }
+                    if (drag != null) {
+                        verticalDrag(drag.id) { change ->
+                            scroll(change.positionChange().y)
+                            change.consume()
+                        }
                     }
                 }
             }
@@ -693,6 +708,10 @@ private fun RowScope.TacticalIconKey(
         }
     }
 }
+
+internal fun terminalCellAt(position: Offset, cellWidth: Float, cellHeight: Float, cols: Int, rows: Int): Pair<Int, Int> =
+    floor(position.x / cellWidth).toInt().coerceIn(0, (cols - 1).coerceAtLeast(0)) to
+        floor(position.y / cellHeight).toInt().coerceIn(0, (rows - 1).coerceAtLeast(0))
 
 internal fun terminalInputDelta(previous: String, next: String): String? {
     if (previous == next) return null

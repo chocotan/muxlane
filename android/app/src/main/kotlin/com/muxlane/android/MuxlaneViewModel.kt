@@ -628,15 +628,14 @@ class MuxlaneSession(private val app: Application) {
         return sendInputBytes(text.toByteArray(), onResult)
     }
 
-    fun scrollTerminal(rows: Int) {
+    fun scrollTerminal(rows: Int, col: Int, row: Int) {
         val agent = _state.value.selectedAgent
         if (agent == null || !_state.value.connected || rows == 0) return
         val count = rows.coerceIn(-100, 100)
-        val cursor = terminal.cursor
         sendInputBytes(
             buildString {
                 repeat(kotlin.math.abs(count)) {
-                    append(String(tmuxWheelReport(count > 0, cursor.col, cursor.row), Charsets.ISO_8859_1))
+                    append(String(tmuxWheelReport(count > 0, col, row), Charsets.ISO_8859_1))
                 }
             }.toByteArray(Charsets.ISO_8859_1),
         )
@@ -1205,7 +1204,7 @@ class MuxlaneViewModel(app: Application) : AndroidViewModel(app) {
     fun respondApproval(agent: String, approvalId: String, reply: ApprovalReply) =
         session.respondApproval(agent, approvalId, reply)
     fun sendInput(text: String, onResult: (Boolean) -> Unit = {}): Boolean = session.sendInput(text, onResult)
-    fun scrollTerminal(rows: Int) = session.scrollTerminal(rows)
+    fun scrollTerminal(rows: Int, col: Int, row: Int) = session.scrollTerminal(rows, col, row)
     fun claimTerminalSize() = session.claimTerminalSize()
     fun resize(cols: Int, rows: Int) = session.resize(cols, rows)
     fun clearTerminal() = session.clearTerminal()
