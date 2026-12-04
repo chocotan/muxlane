@@ -84,6 +84,27 @@ impl ToolCallKind {
             }
         }
         let lower = name.to_ascii_lowercase();
+        let tool_name = lower
+            .rsplit(['.', ':', '/'])
+            .next()
+            .unwrap_or(&lower)
+            .rsplit("__")
+            .next()
+            .unwrap_or(&lower)
+            .replace('_', "");
+        if matches!(
+            tool_name.as_str(),
+            "taskcreate"
+                | "taskupdate"
+                | "taskget"
+                | "tasklist"
+                | "taskexecute"
+                | "taskoutput"
+                | "taskstop"
+                | "taskdelete"
+        ) {
+            return Self::Other;
+        }
         if lower.contains("read") || lower == "view_file" {
             Self::Read
         } else if lower.contains("edit") || lower.contains("replace") || lower.contains("patch") {
@@ -957,6 +978,46 @@ mod tests {
         assert_eq!(
             ToolCallKind::from_tool_name("ripgrep", Some("search")),
             ToolCallKind::Search
+        );
+    }
+
+    #[test]
+    fn task_tools_do_not_use_file_or_execution_kinds() {
+        for tool in [
+            "TaskCreate",
+            "TaskUpdate",
+            "TaskGet",
+            "TaskList",
+            "TaskExecute",
+            "TaskOutput",
+            "TaskStop",
+            "TaskDelete",
+            "task_create",
+            "task_execute",
+        ] {
+            for prefix in ["", "functions.", "tools::", "mcp__tools__"] {
+                let name = format!("{prefix}{tool}");
+                assert_eq!(
+                    ToolCallKind::from_tool_name(&name, None),
+                    ToolCallKind::Other,
+                    "{name}"
+                );
+            }
+        }
+        for name in ["create_file", "write", "functions.create_file"] {
+            assert_eq!(
+                ToolCallKind::from_tool_name(name, None),
+                ToolCallKind::Write,
+                "{name}"
+            );
+        }
+        assert_eq!(
+            ToolCallKind::from_tool_name("TaskCreate", Some("edit")),
+            ToolCallKind::Edit
+        );
+        assert_eq!(
+            ToolCallKind::from_tool_name("TaskExecute", Some("execute")),
+            ToolCallKind::Bash
         );
     }
 
