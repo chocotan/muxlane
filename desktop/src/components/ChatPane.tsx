@@ -933,6 +933,18 @@ export const ChatPane: React.FC<ChatPaneProps> = ({
     }
   }, [atBottom, displayItems.length, lastEntryFingerprint, meta.is_streaming, meta.queued_messages?.length]);
 
+  useLayoutEffect(() => {
+    if (!atBottom) return;
+    const el = scrollRef.current;
+    if (!el) return;
+    const observer = new ResizeObserver(() => {
+      el.scrollTop = el.scrollHeight;
+    });
+    observer.observe(el);
+    if (el.firstElementChild) observer.observe(el.firstElementChild);
+    return () => observer.disconnect();
+  }, [agentId, atBottom]);
+
   const handleScroll = () => {
     const el = scrollRef.current;
     if (!el) return;
