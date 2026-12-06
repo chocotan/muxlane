@@ -768,6 +768,9 @@ fn tmux_config_path() -> PathBuf {
     let path = base.join("tmux.conf");
     const CONFIG: &str = "\
 set-option -g status off
+# tmux persists sessions; keyboard shortcuts belong to the foreground application.
+set-option -g prefix None
+set-option -g prefix2 None
 set-option -g set-titles off
 set-option -g default-terminal \"xterm-256color\"
 set-option -g terminal-overrides \",xterm-256color:RGB,tmux-256color:RGB,*-256color:RGB\"
@@ -975,6 +978,8 @@ mod tests {
     fn muxlane_tmux_config_enables_scrollback_without_status_bar() {
         let config = std::fs::read_to_string(tmux_config_path()).unwrap();
         assert!(config.contains("set-option -g mouse on"));
+        assert!(config.contains("set-option -g prefix None"));
+        assert!(config.contains("set-option -g prefix2 None"));
         assert!(config.contains("set-option -gq allow-passthrough on"));
         assert!(config.contains("set-option -g set-titles off"));
         assert!(config.contains("set-option -g status off"));
@@ -1037,6 +1042,18 @@ mod tests {
 
         for _ in 0..2 {
             configure_tmux_server(&socket, &config);
+        }
+
+        for option in ["prefix", "prefix2"] {
+            let output = std::process::Command::new("tmux")
+                .args(["-L", &socket, "show-options", "-gqv", option])
+                .output()
+                .unwrap();
+            assert_eq!(
+                String::from_utf8_lossy(&output.stdout).trim(),
+                "None",
+                "{option} must not intercept foreground application keys"
+            );
         }
 
         for (event, selection) in [
@@ -1315,6 +1332,56 @@ mod tests {
         );
         s.kill();
     }
+    #[tokio::test]
+    async fn tmux_forwards_ctrl_b_and_following_alt_m_to_foreground() {
+        let socket = format!("muxlane-keys-test-{}-{}", std::process::id(), now_millis());
+        let _cleanup = TmuxServerCleanup::new(socket.clone());
+        let cfg = LaunchCfg {
+            agent: "keys-test".into(),
+            agent_type: AgentType::Shell,
+            cwd: std::env::temp_dir(),
+            env: vec![],
+            program_override: Some("bash".into()),
+            args: vec![
+                "-c".into(),
+                r#"
+stty raw -echo
+printf 'KEYS-READY\r\n'
+keys=""
+IFS= read -r -N 3 -t 3 keys || true
+printf '\r\nKEYS-HEX:%s\r\n' "$(printf '%s' "$keys" | od -An -tx1 | tr -d ' \n')"
+sleep 1
+"#
+                .into(),
+            ],
+            cols: 80,
+            rows: 24,
+            tmux_session: Some("keys".into()),
+        };
+        let session = PtySession::spawn_with_tmux_socket(cfg, &socket).unwrap();
+        let (replay, mut output) = session.subscribe();
+        let mut received = replay.to_vec();
+        for (marker, input) in [
+            (b"KEYS-READY".as_slice(), b"\x02\x1bm".as_slice()),
+            (b"KEYS-HEX:021b6d".as_slice(), b"".as_slice()),
+        ] {
+            tokio::time::timeout(Duration::from_secs(5), async {
+                while !received.windows(marker.len()).any(|bytes| bytes == marker) {
+                    received.extend_from_slice(&output.recv().await.unwrap());
+                }
+            })
+            .await
+            .unwrap_or_else(|_| {
+                panic!(
+                    "tmux intercepted foreground keys: {}",
+                    String::from_utf8_lossy(&received)
+                )
+            });
+            session.write_input(input);
+        }
+        session.kill_persistent();
+    }
+
     #[tokio::test]
     async fn tmux_forwards_default_color_queries_to_renderer() {
         let socket = format!(
