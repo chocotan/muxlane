@@ -118,7 +118,7 @@ struct Shared {
     /// 读线程跟踪的 alt-screen 状态；回放尾部可能不含进入序列，
     /// 屏差镜像需要它才能知道“当前是全屏应用，不会产生 scrollback”。
     alt_screen: AtomicBool,
-    /// 读线程跟踪的输入相关模式（鼠标 / bracketed paste / 应用光标键）。
+    /// 读线程跟踪的终端模式（鼠标 / bracketed paste / 光标）。
     /// tmux 只在客户端 attach 时发一次，之后早被回放环挤掉；后加入的
     /// 订阅者（远端日志刷新、lag resync）因此会退化成 X10 鼠标、丢掉粘贴模式。
     input_modes: std::sync::Mutex<InputModes>,
@@ -127,7 +127,7 @@ struct Shared {
     kitty_cache: std::sync::Mutex<crate::kitty_graphics::KittyGraphicsScanner>,
 }
 
-/// PTY 流里出现过的输入模式。回放只有屏幕内容，这些 DECSET 得随回放补上。
+/// PTY 流里出现过的终端模式。回放只有屏幕内容，这些状态须随回放补上。
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 struct InputModes {
     /// DECSET 1000：只报点击。
@@ -142,10 +142,12 @@ struct InputModes {
     bracketed_paste: bool,
     /// DECSET 1。
     app_cursor: bool,
+    /// DECTCEM；None 表示尚未观察到光标可见性指令。
+    cursor_hidden: Option<bool>,
 }
 
 impl InputModes {
-    /// 重放用的 DECSET 序列，按依赖顺序拼好。
+    /// 重放用的终端模式序列，按依赖顺序拼好。
     fn prefix(&self) -> Vec<u8> {
         let mut out = Vec::new();
         for (enabled, code) in [
@@ -160,46 +162,56 @@ impl InputModes {
                 out.extend_from_slice(format!("\x1b[?{code}h").as_bytes());
             }
         }
+        if let Some(hidden) = self.cursor_hidden {
+            out.extend_from_slice(if hidden { b"\x1b[?25l" } else { b"\x1b[?25h" });
+        }
         out
     }
 }
 
-/// Track `DECSET/DECRST` for the input modes a viewer must know about.
-fn scan_input_modes(mut modes: InputModes, bytes: &[u8]) -> InputModes {
-    let mut i = 0;
-    while i + 3 < bytes.len() {
-        if bytes[i] != 0x1b || bytes[i + 1] != b'[' || bytes[i + 2] != b'?' {
-            i += 1;
-            continue;
+impl vte::Perform for InputModes {
+    fn csi_dispatch(
+        &mut self,
+        params: &vte::Params,
+        intermediates: &[u8],
+        ignore: bool,
+        action: char,
+    ) {
+        if ignore || intermediates != b"?" {
+            return;
         }
-        let start = i + 3;
-        let mut j = start;
-        while j < bytes.len() && (bytes[j].is_ascii_digit() || bytes[j] == b';') {
-            j += 1;
-        }
-        if j >= bytes.len() {
-            break;
-        }
-        let on = match bytes[j] {
-            b'h' => true,
-            b'l' => false,
-            _ => {
-                i = j;
-                continue;
-            }
+        let on = match action {
+            'h' => true,
+            'l' => false,
+            _ => return,
         };
-        for param in bytes[start..j].split(|byte| *byte == b';') {
+        for param in params {
             match param {
-                b"1" => modes.app_cursor = on,
-                b"1000" => modes.click = on,
-                b"1002" => modes.drag = on,
-                b"1003" => modes.motion = on,
-                b"1006" => modes.sgr_mouse = on,
-                b"2004" => modes.bracketed_paste = on,
+                [1] => self.app_cursor = on,
+                [25] => self.cursor_hidden = Some(!on),
+                [1000] => self.click = on,
+                [1002] => self.drag = on,
+                [1003] => self.motion = on,
+                [1006] => self.sgr_mouse = on,
+                [2004] => self.bracketed_paste = on,
                 _ => {}
             }
         }
-        i = j;
+    }
+
+    fn esc_dispatch(&mut self, intermediates: &[u8], ignore: bool, byte: u8) {
+        if !ignore && intermediates.is_empty() && byte == b'c' {
+            *self = Self {
+                cursor_hidden: Some(false),
+                ..Self::default()
+            };
+        }
+    }
+}
+
+fn scan_input_modes(mut modes: InputModes, parser: &mut vte::Parser, bytes: &[u8]) -> InputModes {
+    for &byte in bytes {
+        parser.advance(&mut modes, byte);
     }
     modes
 }
@@ -380,6 +392,7 @@ impl PtySession {
             .spawn(move || {
                 let mut reader = BufReader::with_capacity(16 * 1024, reader);
                 let mut chunk = vec![0u8; 8192];
+                let mut mode_parser = vte::Parser::new();
                 // 读到即发：8KB read 粒度即天然批量，避免小输出滞留聚合缓冲（延迟优先）
                 loop {
                     match reader.read(&mut chunk) {
@@ -396,11 +409,13 @@ impl PtySession {
                                 if next != prev {
                                     shared_ref.alt_screen.store(next, Ordering::Relaxed);
                                 }
+                                let clean = shared_ref
+                                    .kitty_cache
+                                    .lock()
+                                    .map(|mut kitty| kitty.process(&bytes))
+                                    .unwrap_or_else(|_| bytes.to_vec());
                                 if let Ok(mut modes) = shared_ref.input_modes.lock() {
-                                    *modes = scan_input_modes(*modes, &bytes);
-                                }
-                                if let Ok(mut kitty) = shared_ref.kitty_cache.lock() {
-                                    kitty.observe(&bytes);
+                                    *modes = scan_input_modes(*modes, &mut mode_parser, &clean);
                                 }
                                 if let Ok(mut r) = shared_ref.replay.lock() {
                                     r.push(&bytes[..]);
@@ -904,22 +919,28 @@ mod tests {
 
     #[test]
     fn input_mode_scan_tracks_mouse_paste_and_cursor_keys() {
-        let modes = scan_input_modes(InputModes::default(), b"\x1b[?1002h\x1b[?1006h");
+        let mut parser = vte::Parser::new();
+        let modes = scan_input_modes(
+            InputModes::default(),
+            &mut parser,
+            b"\x1b[?1002h\x1b[?1006h",
+        );
         assert!(modes.drag && modes.sgr_mouse && !modes.motion);
         assert_eq!(modes.prefix(), b"\x1b[?1002h\x1b[?1006h");
         // 1003 是全覆盖档；2004 / 1 各自独立。
-        let modes = scan_input_modes(modes, b"\x1b[?1003h\x1b[?2004h\x1b[?1h");
+        let modes = scan_input_modes(modes, &mut parser, b"\x1b[?1003h\x1b[?2004h\x1b[?1h");
         assert!(modes.motion && modes.bracketed_paste && modes.app_cursor);
         assert_eq!(
             modes.prefix(),
             b"\x1b[?1h\x1b[?1002h\x1b[?1003h\x1b[?1006h\x1b[?2004h"
         );
         // 关掉 1003 不影响仍在生效的 1002。
-        let modes = scan_input_modes(modes, b"\x1b[?1003l");
+        let modes = scan_input_modes(modes, &mut parser, b"\x1b[?1003l");
         assert!(!modes.motion && modes.drag);
         // 应用退出时整组关闭，前缀归空。
         let modes = scan_input_modes(
             modes,
+            &mut parser,
             b"\x1b[?1000l\x1b[?1002l\x1b[?1006l\x1b[?2004l\x1b[?1l",
         );
         assert_eq!(modes, InputModes::default());
@@ -929,12 +950,83 @@ mod tests {
     /// 回放本身只有屏幕内容；没有模式前缀时，后加入的查看器会退化发 X10 鼠标。
     #[test]
     fn replay_prefix_restores_mouse_modes_for_late_viewers() {
-        let modes = scan_input_modes(InputModes::default(), b"\x1b[?1002h\x1b[?1006h");
+        let mut parser = vte::Parser::new();
+        let modes = scan_input_modes(
+            InputModes::default(),
+            &mut parser,
+            b"\x1b[?1002h\x1b[?1006h",
+        );
         let viewer = crate::VTerm::new(80, 24);
         assert!(!viewer.modes().mouse);
         viewer.feed_silent(&modes.prefix());
         assert!(viewer.modes().mouse, "viewer must learn mouse tracking");
         assert!(viewer.modes().sgr_mouse, "viewer must send SGR, not X10");
+    }
+
+    #[test]
+    fn replay_prefix_preserves_hidden_cursor_after_the_hide_sequence_is_truncated() {
+        let mut output = b"\x1b[?25l".to_vec();
+        for _ in 0..5000 {
+            output.extend_from_slice(b"\x1b[2;3HWorking on a long task");
+        }
+        let modes = scan_input_modes(InputModes::default(), &mut vte::Parser::new(), &output);
+        let mut replay = ReplayBuffer::new(REPLAY_CAP);
+        replay.push(&output);
+        let tail = replay.tail(64 * 1024);
+        assert!(!tail.windows(6).any(|bytes| bytes == b"\x1b[?25l"));
+
+        let viewer = crate::VTerm::new(80, 24);
+        viewer.feed_silent(&modes.prefix());
+        viewer.feed_silent(&tail);
+        let snapshot = viewer.render_snapshot();
+        assert!(
+            snapshot.cursor.is_none(),
+            "a late remote viewer must not blink a cursor over task output"
+        );
+        assert!(
+            snapshot.logical_cursor.is_some(),
+            "IME still needs a logical position"
+        );
+    }
+
+    #[test]
+    fn replay_prefix_restores_a_shown_cursor_when_the_viewer_was_hidden() {
+        let modes = scan_input_modes(InputModes::default(), &mut vte::Parser::new(), b"\x1b[?25h");
+        let viewer = crate::VTerm::new(80, 24);
+        viewer.feed_silent(b"\x1b[?25l");
+        viewer.feed_silent(&modes.prefix());
+        viewer.feed_silent(b"\x1b[2;3HReady for input");
+        assert!(
+            viewer.render_snapshot().cursor.is_some(),
+            "replay must restore visible cursors as well as hidden cursors"
+        );
+    }
+
+    #[test]
+    fn cursor_modes_survive_every_control_sequence_split_and_reset() {
+        let hide = b"\x1b[?25l";
+        let show = b"\x1b[?25h";
+        for split in 0..=hide.len() {
+            let mut parser = vte::Parser::new();
+            let modes = scan_input_modes(InputModes::default(), &mut parser, &hide[..split]);
+            let modes = scan_input_modes(modes, &mut parser, &hide[split..]);
+            assert_eq!(modes.prefix(), hide, "hide split at {split}");
+            let modes = scan_input_modes(modes, &mut parser, &show[..split]);
+            let modes = scan_input_modes(modes, &mut parser, &show[split..]);
+            assert_eq!(modes.prefix(), show, "show split at {split}");
+            let modes = scan_input_modes(modes, &mut parser, hide);
+            let modes = scan_input_modes(modes, &mut parser, b"\x1bc");
+            assert_eq!(modes.prefix(), show, "reset must restore a visible cursor");
+        }
+    }
+
+    #[test]
+    fn cursor_mode_scan_keeps_controls_interleaved_with_kitty_images() {
+        let mut kitty = crate::kitty_graphics::KittyGraphicsScanner::new();
+        let clean = kitty.process(b"\x1b_Ga=t,f=32,s=1,v=1,i=1;AAAA\x1b[?25lAA==\x1b\\");
+        let modes = scan_input_modes(InputModes::default(), &mut vte::Parser::new(), &clean);
+        assert_eq!(modes.prefix(), b"\x1b[?25l");
+        assert_eq!(kitty.image_count(), 1);
     }
 
     #[test]
