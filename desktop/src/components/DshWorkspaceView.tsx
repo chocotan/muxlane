@@ -14,6 +14,7 @@ import {
   Server,
 } from "lucide-react";
 import { extractDshToken, normalizeWebUrl, preserveDshToken } from "../state/webSessions";
+import { DSH_MENU_POSITIONING_SCRIPT } from "../shared/dshMenuPosition";
 
 interface WebviewElement extends HTMLElement {
   src: string;
@@ -22,6 +23,7 @@ interface WebviewElement extends HTMLElement {
   goForward: () => void;
   canGoBack: () => boolean;
   canGoForward: () => boolean;
+  executeJavaScript: (code: string) => Promise<unknown>;
 }
 
 interface WebviewFailLoadEvent extends Event {
@@ -86,6 +88,7 @@ export const DshWorkspaceView: React.FC<DshWorkspaceViewProps> = ({
   const [webviewError, setWebviewError] = useState<string | null>(null);
   const [canBack, setCanBack] = useState(false);
   const [canForward, setCanForward] = useState(false);
+  const activeError = error || webviewError;
 
   const bootDsh = useCallback(
     async (customUrl?: string) => {
@@ -119,7 +122,7 @@ export const DshWorkspaceView: React.FC<DshWorkspaceViewProps> = ({
 
   useEffect(() => {
     const wv = webviewRef.current;
-    if (!wv || !resolvedUrl) return;
+    if (!wv || !resolvedUrl || loading || activeError) return;
 
     const syncNav = () => {
       try {
@@ -149,9 +152,15 @@ export const DshWorkspaceView: React.FC<DshWorkspaceViewProps> = ({
       syncNav();
     };
 
+    const onDomReady = () => {
+      void wv.executeJavaScript(DSH_MENU_POSITIONING_SCRIPT).catch(() => {});
+    };
+
     const onCrashed = () => {
       setWebviewError("WebView 渲染进程异常退出，请点击刷新或重启服务。");
     };
+
+    wv.addEventListener("dom-ready", onDomReady);
 
     wv.addEventListener("did-navigate", onNavigate);
     wv.addEventListener("did-navigate-in-page", onNavigate);
@@ -160,6 +169,7 @@ export const DshWorkspaceView: React.FC<DshWorkspaceViewProps> = ({
     wv.addEventListener("crashed", onCrashed);
     wv.addEventListener("render-process-gone", onCrashed);
     return () => {
+      wv.removeEventListener("dom-ready", onDomReady);
       wv.removeEventListener("did-navigate", onNavigate);
       wv.removeEventListener("did-navigate-in-page", onNavigate);
       wv.removeEventListener("did-fail-load", onFailLoad);
@@ -167,7 +177,7 @@ export const DshWorkspaceView: React.FC<DshWorkspaceViewProps> = ({
       wv.removeEventListener("crashed", onCrashed);
       wv.removeEventListener("render-process-gone", onCrashed);
     };
-  }, [resolvedUrl]);
+  }, [resolvedUrl, loading, activeError]);
 
   const handleRestart = async () => {
     writeHostCustomDshUrl(hostId, "");
@@ -199,7 +209,6 @@ export const DshWorkspaceView: React.FC<DshWorkspaceViewProps> = ({
     }
   };
 
-  const activeError = error || webviewError;
   const dshToken = extractDshToken(resolvedUrl) || extractDshToken(addressInput);
   const copyValue = async (text: string, kind: "url" | "token") => {
     if (!text) return;
