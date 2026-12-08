@@ -180,6 +180,7 @@ fn decode_kitty_image_bytes(stored: &muxlane_term::StoredImage) -> anyhow::Resul
             let decoder =
                 image::ImageReader::with_format(std::io::Cursor::new(&stored.bytes), image_format);
             let (width, height) = decoder.into_dimensions()?;
+            anyhow::ensure!(width > 0 && height > 0, "image dimensions must be non-zero");
             anyhow::ensure!(
                 width <= KITTY_MAX_IMAGE_PIXELS && height <= KITTY_MAX_IMAGE_PIXELS,
                 "image {width}x{height} exceeds {KITTY_MAX_IMAGE_PIXELS}px limit"
@@ -200,6 +201,7 @@ fn decode_kitty_image_bytes(stored: &muxlane_term::StoredImage) -> anyhow::Resul
             let (Some(width), Some(height)) = (stored.width, stored.height) else {
                 anyhow::bail!("raw pixel image without s=/v= size");
             };
+            anyhow::ensure!(width > 0 && height > 0, "image dimensions must be non-zero");
             anyhow::ensure!(
                 width <= KITTY_MAX_IMAGE_PIXELS && height <= KITTY_MAX_IMAGE_PIXELS,
                 "image {width}x{height} exceeds {KITTY_MAX_IMAGE_PIXELS}px limit"
@@ -225,6 +227,29 @@ fn decode_kitty_image_bytes(stored: &muxlane_term::StoredImage) -> anyhow::Resul
             )))
         }
         other => anyhow::bail!("unsupported kitty image format f={other}"),
+    }
+}
+
+fn kitty_image_bounds(
+    cell_origin: Point<Pixels>,
+    img_col: u32,
+    img_row: u32,
+    cell_size: gpui::Size<Pixels>,
+    placement_size: (u32, u32),
+    image_size: gpui::Size<gpui::DevicePixels>,
+) -> Bounds<Pixels> {
+    let width = f32::from(cell_size.width) * placement_size.0.max(1) as f32;
+    let height = f32::from(cell_size.height) * placement_size.1.max(1) as f32;
+    let scale = (width / image_size.width.0 as f32).min(height / image_size.height.0 as f32);
+    Bounds {
+        origin: point(
+            cell_origin.x - cell_size.width * img_col as f32,
+            cell_origin.y - cell_size.height * img_row as f32,
+        ),
+        size: size(
+            gpui::px(image_size.width.0 as f32 * scale),
+            gpui::px(image_size.height.0 as f32 * scale),
+        ),
     }
 }
 
@@ -1773,16 +1798,14 @@ impl Render for TermView {
                             let (total_cols, total_rows) = kitty_vterm
                                 .kitty_placement_size(image_id)
                                 .unwrap_or((1, 1));
-                            let image_bounds = Bounds {
-                                origin: point(
-                                    cell_origin.x - measured_cell * img_col as f32,
-                                    cell_origin.y - line_height * img_row as f32,
-                                ),
-                                size: size(
-                                    measured_cell * total_cols.max(1) as f32,
-                                    line_height * total_rows.max(1) as f32,
-                                ),
-                            };
+                            let image_bounds = kitty_image_bounds(
+                                cell_origin,
+                                img_col,
+                                img_row,
+                                size(measured_cell, line_height),
+                                (total_cols, total_rows),
+                                image.size(0),
+                            );
                             Some((image, image_bounds))
                         };
 
@@ -2335,6 +2358,69 @@ fn dim_u32(c: u32) -> u32 {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn kitty_images_preserve_aspect_ratio_across_cell_sizes() {
+        for (cell_width, cell_height) in [(8.0, 17.0), (7.8, 16.9), (12.0, 24.0)] {
+            for (width, height) in [(1080, 1080), (1600, 900), (900, 1600)] {
+                let bounds = kitty_image_bounds(
+                    point(gpui::px(12.0), gpui::px(8.0)),
+                    0,
+                    0,
+                    size(gpui::px(cell_width), gpui::px(cell_height)),
+                    (28, 14),
+                    size(gpui::DevicePixels(width), gpui::DevicePixels(height)),
+                );
+                let drawn_width = f32::from(bounds.size.width);
+                let drawn_height = f32::from(bounds.size.height);
+                assert!((drawn_width / drawn_height - width as f32 / height as f32).abs() < 0.0001);
+                assert!(drawn_width <= cell_width * 28.0 + 0.001);
+                assert!(drawn_height <= cell_height * 14.0 + 0.001);
+                assert!(
+                    (drawn_width - cell_width * 28.0).abs() < 0.001
+                        || (drawn_height - cell_height * 14.0).abs() < 0.001
+                );
+                assert_eq!(bounds.origin, point(gpui::px(12.0), gpui::px(8.0)));
+            }
+        }
+    }
+
+    #[test]
+    fn kitty_images_keep_the_placeholder_source_origin_when_scrolled() {
+        let bounds_at = |x, y, col, row| {
+            kitty_image_bounds(
+                point(gpui::px(x), gpui::px(y)),
+                col,
+                row,
+                size(gpui::px(8.0), gpui::px(17.0)),
+                (28, 14),
+                size(gpui::DevicePixels(1080), gpui::DevicePixels(1080)),
+            )
+        };
+        let bounds = bounds_at(104.0, 30.0, 3, 5);
+        assert_eq!(bounds.origin, point(gpui::px(80.0), gpui::px(-55.0)));
+        assert!((f32::from(bounds.size.width) - 224.0).abs() < 0.001);
+        assert!((f32::from(bounds.size.height) - 224.0).abs() < 0.001);
+        assert_eq!(bounds_at(112.0, 64.0, 4, 7), bounds);
+        let scrolled = bounds_at(104.0, 30.0, 3, 6);
+        assert_eq!(scrolled.size, bounds.size);
+        assert_eq!(scrolled.origin, point(gpui::px(80.0), gpui::px(-72.0)));
+    }
+
+    #[test]
+    fn kitty_image_decode_rejects_zero_dimensions() {
+        for format in [24, 32] {
+            for (width, height) in [(0, 1), (1, 0), (0, 0)] {
+                let stored = muxlane_term::StoredImage {
+                    format,
+                    width: Some(width),
+                    height: Some(height),
+                    bytes: Vec::new(),
+                };
+                assert!(decode_kitty_image_bytes(&stored).is_err());
+            }
+        }
+    }
 
     #[test]
     fn link_targets_open_only_web_urls_and_existing_local_directories() {

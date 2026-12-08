@@ -2,6 +2,7 @@ import { describe, expect, it } from "vitest";
 import { Terminal } from "@xterm/xterm";
 import {
   diacriticIndex,
+  fitKittyImage,
   KittyGraphicsScanner,
   registerKittyUnicodeVersion,
   scanKittyViewportPlaceholders,
@@ -11,6 +12,46 @@ import {
 function bytes(s: string): Uint8Array {
   return new TextEncoder().encode(s);
 }
+
+describe("Kitty image aspect ratio", () => {
+  it("does not squeeze square images into a non-square cell grid", () => {
+    const fitted = fitKittyImage(1080, 1080, 28 * 7.8, 14 * 16.9);
+    expect(fitted.width).toBeCloseTo(218.4);
+    expect(fitted.height).toBeCloseTo(218.4);
+  });
+
+  it("fits landscape and portrait images without stretching", () => {
+    const landscape = fitKittyImage(1600, 900, 224, 238);
+    expect(landscape.width).toBeCloseTo(224);
+    expect(landscape.height).toBeCloseTo(126);
+    const portrait = fitKittyImage(900, 1600, 400, 200);
+    expect(portrait.width).toBeCloseTo(112.5);
+    expect(portrait.height).toBeCloseTo(200);
+  });
+
+  it("derives a missing dimension from the original ratio", () => {
+    expect(fitKittyImage(400, 200, 80 * 8)).toEqual({ width: 640, height: 320 });
+    expect(fitKittyImage(400, 200, undefined, 24 * 17)).toEqual({ width: 816, height: 408 });
+    expect(fitKittyImage(400, 200)).toEqual({ width: 400, height: 200 });
+  });
+
+  it("keeps the same source ratio when font cell sizes change", () => {
+    for (const [cellWidth, cellHeight] of [[8, 17], [7.8, 16.9], [12, 24]]) {
+      for (const [width, height] of [[1080, 1080], [1600, 900], [900, 1600]]) {
+        const fitted = fitKittyImage(width, height, 28 * cellWidth, 14 * cellHeight);
+        expect(fitted.width / fitted.height).toBeCloseTo(width / height);
+        expect(fitted.width).toBeLessThanOrEqual(28 * cellWidth + 1e-8);
+        expect(fitted.height).toBeLessThanOrEqual(14 * cellHeight + 1e-8);
+      }
+    }
+  });
+
+  it("does not generate non-finite drawing coordinates from invalid sizes", () => {
+    expect(fitKittyImage(0, 100, 200, 200)).toEqual({ width: 0, height: 0 });
+    expect(fitKittyImage(100, 100, 0, 200)).toEqual({ width: 0, height: 0 });
+    expect(fitKittyImage(100, 100, Infinity, Infinity)).toEqual({ width: 0, height: 0 });
+  });
+});
 
 describe("KittyGraphicsScanner", () => {
   it("strips APC image transmission while preserving surrounding text and chunked m=1 payload", () => {

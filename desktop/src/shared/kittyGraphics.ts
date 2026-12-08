@@ -592,6 +592,16 @@ export class KittyGraphicsScanner {
   }
 }
 
+export function fitKittyImage(imageWidth: number, imageHeight: number, width?: number, height?: number) {
+  const scale = width === undefined && height === undefined
+    ? 1
+    : Math.min(width === undefined ? Infinity : width / imageWidth, height === undefined ? Infinity : height / imageHeight);
+  if (imageWidth <= 0 || imageHeight <= 0 || !Number.isFinite(imageWidth) || !Number.isFinite(imageHeight) || !Number.isFinite(scale) || scale <= 0) {
+    return { width: 0, height: 0 };
+  }
+  return { width: imageWidth * scale, height: imageHeight * scale };
+}
+
 export interface KittyDrawSlice {
   imageId: number;
   /** Viewport cell coordinates */

@@ -6,6 +6,7 @@ import { WebglAddon } from "@xterm/addon-webgl";
 import { Methods, type TermSubscribeResult } from "../shared/protocol";
 import {
   decodeKittyImageBitmap,
+  fitKittyImage,
   KittyGraphicsScanner,
   registerKittyUnicodeVersion,
   scanKittyViewportPlaceholders,
@@ -434,16 +435,24 @@ export const TerminalPane: React.FC<TerminalPaneProps> = ({
         }
         renderedIds.add(slice.imageId);
 
-        const sx = (slice.srcColStart / slice.totalCols) * bmp.width;
-        const sy = (slice.srcRowStart / slice.totalRows) * bmp.height;
-        const sw = Math.min(bmp.width - sx, (slice.spanCols / slice.totalCols) * bmp.width);
-        const sh = Math.min(bmp.height - sy, (slice.spanRows / slice.totalRows) * bmp.height);
-        // Opaque fill prevents transparent PNG regions from exposing U+10EEEE glyphs beneath
+        const fitted = fitKittyImage(
+          bmp.width, bmp.height, slice.totalCols * cellW, slice.totalRows * cellH,
+        );
+        // Fit the full placement before clipping visible cells, so scrolling never rescales it.
         ctx.fillStyle = termBg;
         ctx.fillRect(dx, dy, dw, dh);
-        if (sw > 0 && sh > 0) {
-          ctx.drawImage(bmp, sx, sy, sw, sh, dx, dy, dw, dh);
-        }
+        ctx.save();
+        ctx.beginPath();
+        ctx.rect(dx, dy, dw, dh);
+        ctx.clip();
+        ctx.drawImage(
+          bmp,
+          dx - slice.srcColStart * cellW,
+          dy - slice.srcRowStart * cellH,
+          fitted.width,
+          fitted.height,
+        );
+        ctx.restore();
       }
 
       // 1b. Mask orphan U+10EEEE placeholder regions whose image upload was lost/evicted
@@ -479,17 +488,17 @@ export const TerminalPane: React.FC<TerminalPaneProps> = ({
           if (renderedIds.has(dp.id)) continue;
           const bmp = kittyBitmaps.get(dp.id);
           if (!bmp) continue;
-          const drawCols = dp.cols ?? Math.max(1, Math.min(term.cols - dp.col, Math.ceil(bmp.width / cellW)));
-          const drawRows = dp.rows ?? Math.max(1, Math.ceil(bmp.height / cellH));
-          const screenRow = dp.absRow - viewportY;
-          if (screenRow + drawRows <= 0 || screenRow >= term.rows) continue;
+          const requestedWidth = dp.cols === undefined ? undefined : dp.cols * cellW;
+          const requestedHeight = dp.rows === undefined ? undefined : dp.rows * cellH;
+          const fitted = fitKittyImage(bmp.width, bmp.height, requestedWidth, requestedHeight);
           const dx = dp.col * cellW;
-          const dy = screenRow * cellH;
-          const dw = drawCols * cellW;
-          const dh = drawRows * cellH;
+          const dy = (dp.absRow - viewportY) * cellH;
+          const dw = requestedWidth ?? fitted.width;
+          const dh = requestedHeight ?? fitted.height;
+          if (dy + dh <= 0 || dy >= height) continue;
           ctx.fillStyle = termBg;
           ctx.fillRect(dx, dy, dw, dh);
-          ctx.drawImage(bmp, dx, dy, dw, dh);
+          ctx.drawImage(bmp, dx, dy, fitted.width, fitted.height);
         }
       }
     };
