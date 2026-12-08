@@ -18,12 +18,17 @@ import type {
   WorkspaceGitChanges,
   WorkspaceGitFile,
 } from "../src/shared/protocol";
+import { PageSubscriptions } from "../src/shared/pageSubscriptions";
 import { DshWebManager } from "./dsh-manager";
 import { HostManager, readRelayConfig, writeRelayConfig } from "./host-manager";
 import { MuxlaneSocketClient, resolveMuxlaneSocketPath } from "./muxlane-socket";
 
 let mainWindow: BrowserWindow | null = null;
 let rpcClient: MuxlaneSocketClient | null = null;
+const pageSubscriptions = new PageSubscriptions(async (method, params) => {
+  if (!rpcClient) throw new Error("Muxlane client not initialized");
+  return rpcClient.call(method, params);
+});
 let hostManager: HostManager | null = null;
 const configuredWebviewSessions = new WeakSet<Electron.Session>();
 const dshManager = new DshWebManager({
@@ -73,6 +78,12 @@ function createWindow(): void {
   if (process.platform !== "darwin") {
     mainWindow.removeMenu();
   }
+
+  mainWindow.webContents.on("did-start-navigation", (details) => {
+    pageSubscriptions.onNavigation(details);
+  });
+  mainWindow.webContents.on("render-process-gone", () => pageSubscriptions.clear());
+  mainWindow.webContents.on("destroyed", () => pageSubscriptions.clear());
 
   mainWindow.webContents.setWindowOpenHandler(({ url }) => {
     if (url.startsWith("http://") || url.startsWith("https://")) {
@@ -182,8 +193,11 @@ function setupRpcAndHosts(): void {
 }
 
 function setupIpc(): void {
-  ipcMain.handle("muxlane:rpc", async (_ev, method: string, params: unknown) => {
+  ipcMain.handle("muxlane:rpc", async (ev, method: string, params: unknown) => {
     if (!rpcClient) throw new Error("Muxlane client not initialized");
+    if (ev.sender === mainWindow?.webContents) {
+      return pageSubscriptions.call(method, params ?? {});
+    }
     return rpcClient.call(method, params ?? {});
   });
 
