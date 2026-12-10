@@ -125,6 +125,8 @@ struct Shared {
     /// 读线程缓存的 Kitty 图片与虚拟占位，避免回放环滚动或 resync 截断 64KB 后
     /// 屏幕上只剩 U+10EEEE 占位符变成乱码。
     kitty_cache: std::sync::Mutex<crate::kitty_graphics::KittyGraphicsScanner>,
+    /// Viewport metadata only: image pixels stay in kitty_cache, history stays in tmux.
+    screen: crate::VTerm,
 }
 
 /// PTY 流里出现过的终端模式。回放只有屏幕内容，这些状态须随回放补上。
@@ -144,6 +146,8 @@ struct InputModes {
     app_cursor: bool,
     /// DECTCEM；None 表示尚未观察到光标可见性指令。
     cursor_hidden: Option<bool>,
+    /// DECSCUSR cursor shape/blink mode.
+    cursor_style: Option<u16>,
 }
 
 impl InputModes {
@@ -165,6 +169,9 @@ impl InputModes {
         if let Some(hidden) = self.cursor_hidden {
             out.extend_from_slice(if hidden { b"\x1b[?25l" } else { b"\x1b[?25h" });
         }
+        if let Some(style) = self.cursor_style {
+            out.extend_from_slice(format!("\x1b[{style} q").as_bytes());
+        }
         out
     }
 }
@@ -177,6 +184,14 @@ impl vte::Perform for InputModes {
         ignore: bool,
         action: char,
     ) {
+        if !ignore && intermediates == b" " && action == 'q' {
+            self.cursor_style = params
+                .iter()
+                .next()
+                .and_then(|param| param.first())
+                .copied();
+            return;
+        }
         if ignore || intermediates != b"?" {
             return;
         }
@@ -363,6 +378,7 @@ impl PtySession {
             alt_screen: AtomicBool::new(initial_alt_screen),
             input_modes: std::sync::Mutex::new(InputModes::default()),
             kitty_cache: std::sync::Mutex::new(crate::kitty_graphics::KittyGraphicsScanner::new()),
+            screen: crate::VTerm::new_screen(cfg.cols, cfg.rows),
         });
 
         let session = Arc::new(PtySession {
@@ -409,11 +425,16 @@ impl PtySession {
                                 if next != prev {
                                     shared_ref.alt_screen.store(next, Ordering::Relaxed);
                                 }
-                                let clean = shared_ref
+                                let (clean, fallback) = shared_ref
                                     .kitty_cache
                                     .lock()
-                                    .map(|mut kitty| kitty.process(&bytes))
-                                    .unwrap_or_else(|_| bytes.to_vec());
+                                    .map(|mut kitty| {
+                                        let clean = kitty.process(&bytes);
+                                        (clean, kitty.latest_placement_id())
+                                    })
+                                    .unwrap_or_else(|_| (bytes.to_vec(), None));
+                                shared_ref.screen.set_kitty_fallback(fallback);
+                                shared_ref.screen.feed_silent(&clean);
                                 if let Ok(mut modes) = shared_ref.input_modes.lock() {
                                     *modes = scan_input_modes(*modes, &mut mode_parser, &clean);
                                 }
@@ -483,6 +504,93 @@ impl PtySession {
         (self.with_replay_prefixes(snap, true), rx)
     }
 
+    /// Stream a fresh native viewport redraw; no terminal history is copied or sent.
+    pub fn subscribe_screen(
+        &self,
+        allow_redraw: bool,
+    ) -> (
+        bytes::Bytes,
+        broadcast::Receiver<bytes::Bytes>,
+        crate::KittyReplayState,
+    ) {
+        let _gate = self.shared.stream_gate.lock().ok();
+        let rx = self.tap_tx.subscribe();
+        let needs_replay = self
+            .shared
+            .kitty_cache
+            .lock()
+            .map(|kitty| kitty.has_direct_placements() || kitty.has_pending_transfer())
+            .unwrap_or(true);
+        if allow_redraw && !needs_replay && self.redraw_tmux_client() {
+            let mut prefix = b"\x1b(B\x1b[0m".to_vec();
+            if self.shared.screen.modes().alt_screen {
+                prefix.extend_from_slice(b"\x1b[?1049h");
+            }
+            prefix.extend_from_slice(&self.with_replay_prefixes(bytes::Bytes::new(), false));
+            let images = self.kitty_replay_state(false);
+            return (prefix.into(), rx, images);
+        }
+        // shortcut: legacy/direct/non-tmux viewers keep bounded replay until native redraw is safe.
+        (self.resync_snapshot(), rx, self.kitty_replay_state(true))
+    }
+
+    fn kitty_replay_state(&self, replay_included_images: bool) -> crate::KittyReplayState {
+        self.shared
+            .kitty_cache
+            .lock()
+            .map(|kitty| kitty.replay_state(replay_included_images))
+            .unwrap_or_default()
+    }
+
+    fn redraw_tmux_client(&self) -> bool {
+        let Some(server) = self.tmux_server_name.as_deref() else {
+            return false;
+        };
+        #[cfg(unix)]
+        let tty = self
+            .pty_master
+            .lock()
+            .ok()
+            .and_then(|master| master.tty_name());
+        #[cfg(not(unix))]
+        let tty: Option<PathBuf> = None;
+        let Some(tty) = tty else {
+            return false;
+        };
+        std::process::Command::new("tmux")
+            .args(["-L", server, "refresh-client", "-t"])
+            .arg(tty)
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null())
+            .status()
+            .is_ok_and(|status| status.success())
+    }
+
+    pub fn has_graphics(&self) -> bool {
+        self.shared
+            .kitty_cache
+            .lock()
+            .map(|kitty| kitty.image_count() != 0 || kitty.has_pending_transfer())
+            .unwrap_or(true)
+    }
+
+    /// Supply pixels only when their placeholders become visible to this subscriber.
+    pub fn visible_image_prefix(
+        &self,
+        sent: &mut crate::kitty_graphics::KittyReplayState,
+    ) -> Vec<u8> {
+        let _gate = self.shared.stream_gate.lock().ok();
+        let Ok(kitty) = self.shared.kitty_cache.lock() else {
+            return Vec::new();
+        };
+        let visible = if kitty.image_count() == 0 {
+            std::collections::HashSet::new()
+        } else {
+            self.shared.screen.visible_image_ids()
+        };
+        kitty.replay_missing(&visible, sent)
+    }
+
     pub fn replay_snapshot(&self) -> bytes::Bytes {
         let snap = self
             .shared
@@ -493,8 +601,7 @@ impl PtySession {
         self.with_replay_prefixes(snap, true)
     }
 
-    /// Tail used when a remote subscriber must rebuild its screen. One screen is
-    /// all a viewer needs; older output only costs bandwidth on every open.
+    /// Compatibility tail for viewers or PTYs that cannot consume a native viewport redraw.
     pub fn resync_snapshot(&self) -> bytes::Bytes {
         let tail = self
             .shared
@@ -574,6 +681,7 @@ impl PtySession {
     /// TIOCGWINSZ 不填这两个字段的话，Kitty 图形协议的客户端（如 `kitten icat`）会直接拒绝发图，
     /// 因为它无法把像素尺寸换算成格子。
     pub fn resize(&self, cols: u16, rows: u16, pixel_width: u16, pixel_height: u16) -> Result<()> {
+        let _gate = self.shared.stream_gate.lock().ok();
         self.pty_master
             .lock()
             .map_err(|_| anyhow::anyhow!("pty master lock poisoned"))?
@@ -583,6 +691,7 @@ impl PtySession {
                 pixel_width,
                 pixel_height,
             })?;
+        self.shared.screen.resize(cols, rows);
         self.size.store(pack_size(cols, rows), Ordering::Relaxed);
         Ok(())
     }
@@ -1424,6 +1533,178 @@ mod tests {
         );
         s.kill();
     }
+    #[test]
+    fn replay_prefix_preserves_cursor_style_across_input_chunks() {
+        let mut parser = vte::Parser::new();
+        let modes = scan_input_modes(InputModes::default(), &mut parser, b"\x1b[6");
+        let modes = scan_input_modes(modes, &mut parser, b" q");
+        assert_eq!(modes.cursor_style, Some(6));
+        assert!(modes.prefix().windows(5).any(|bytes| bytes == b"\x1b[6 q"));
+        let modes = scan_input_modes(modes, &mut parser, b"\x1b[0 q");
+        assert_eq!(modes.cursor_style, Some(0));
+    }
+
+    #[tokio::test]
+    async fn remote_subscription_redraws_only_the_current_tmux_screen() {
+        let socket = format!(
+            "muxlane-screen-test-{}-{}",
+            std::process::id(),
+            now_millis()
+        );
+        let _cleanup = TmuxServerCleanup::new(socket.clone());
+        let session = PtySession::spawn_with_tmux_socket(
+            LaunchCfg {
+                agent: "screen-test".into(),
+                agent_type: AgentType::Shell,
+                cwd: std::env::temp_dir(),
+                env: vec![],
+                program_override: Some("bash".into()),
+                args: vec![
+                    "-c".into(),
+                    "stty -echo; printf '\\033[2J\\033[H\\033[31mFIXED-HEADER中文é\\033[0m\\033[8;4HCURRENT-SCREEN-READY\\033[?25l\\033[6 q\\033[9;7H'; read -r line; printf 'LIVE-CONTINUATION'; sleep 10".into(),
+                ],
+                cols: 80,
+                rows: 12,
+                tmux_session: Some("screen".into()),
+            },
+            &socket,
+        )
+        .unwrap();
+        tokio::time::timeout(Duration::from_secs(5), async {
+            while !session
+                .shared
+                .screen
+                .text_lines()
+                .join("\n")
+                .contains("CURRENT-SCREEN-READY")
+                || session.shared.input_modes.lock().unwrap().cursor_hidden != Some(true)
+            {
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .expect("fixture screen ready");
+        // Detect accidental replay even when tmux coalesces the producer's old output.
+        session
+            .shared
+            .replay
+            .lock()
+            .unwrap()
+            .push(&b"HISTORY-ONLY-DO-NOT-SEND\r\n".repeat(10000));
+        let legacy_bytes = session.resync_snapshot().len();
+        let (legacy, _, _) = session.subscribe_screen(false);
+        assert!(legacy.windows(12).any(|bytes| bytes == b"HISTORY-ONLY"));
+        let mut total_sent = 0;
+        for attempt in 0..2 {
+            let (prefix, mut output, _) = session.subscribe_screen(true);
+            assert!(prefix.len() < 128, "initial frame is modes, not history");
+            let viewer = crate::VTerm::new(80, 12);
+            viewer.feed_silent(&prefix);
+            let mut received = prefix.to_vec();
+            tokio::time::timeout(Duration::from_secs(5), async {
+                while !viewer
+                    .text_lines()
+                    .join("\n")
+                    .contains("CURRENT-SCREEN-READY")
+                {
+                    let chunk = output.recv().await.unwrap();
+                    received.extend_from_slice(&chunk);
+                    viewer.feed_silent(&chunk);
+                }
+            })
+            .await
+            .expect("native current screen redraw");
+            assert!(!received.windows(12).any(|bytes| bytes == b"HISTORY-ONLY"));
+            assert!(
+                received.len() < 8192,
+                "one 80x12 viewport: {} bytes",
+                received.len()
+            );
+            let expected = session.shared.screen.render_snapshot();
+            let actual = viewer.render_snapshot();
+            assert_eq!(actual.rows, expected.rows);
+            let cursor = |snapshot: &crate::vterm::RenderSnapshot| {
+                snapshot
+                    .logical_cursor
+                    .as_ref()
+                    .map(|cursor| (cursor.col, cursor.row))
+            };
+            assert_eq!(cursor(&actual), cursor(&expected));
+            assert!(
+                viewer.render_snapshot().cursor.is_none(),
+                "hidden cursor remains hidden"
+            );
+            assert!(
+                viewer.modes().alt_screen,
+                "restore outer tmux client alternate screen"
+            );
+            total_sent += received.len();
+            if attempt == 0 {
+                session.write_input(b"continue\n");
+                tokio::time::timeout(Duration::from_secs(5), async {
+                    while !viewer.text_lines().join("\n").contains("LIVE-CONTINUATION") {
+                        viewer.feed_silent(&output.recv().await.unwrap());
+                    }
+                })
+                .await
+                .expect("live output after snapshot");
+            }
+        }
+        eprintln!("remote screen: old tail {legacy_bytes} bytes; two current-screen opens {total_sent} bytes");
+        session.kill_persistent();
+    }
+
+    #[tokio::test]
+    async fn remote_screen_redraw_completes_during_continuous_output() {
+        let socket = format!(
+            "muxlane-screen-burst-{}-{}",
+            std::process::id(),
+            now_millis()
+        );
+        let _cleanup = TmuxServerCleanup::new(socket.clone());
+        let session = PtySession::spawn_with_tmux_socket(
+            LaunchCfg {
+                agent: "screen-burst".into(),
+                agent_type: AgentType::Shell,
+                cwd: std::env::temp_dir(),
+                env: vec![],
+                program_override: Some("bash".into()),
+                args: vec![
+                    "-c".into(),
+                    "while :; do printf '\\rBUSY-CURRENT-VIEW'; done".into(),
+                ],
+                cols: 80,
+                rows: 12,
+                tmux_session: Some("burst".into()),
+            },
+            &socket,
+        )
+        .unwrap();
+        tokio::time::timeout(Duration::from_secs(5), async {
+            while !session
+                .shared
+                .screen
+                .text_lines()
+                .join("\n")
+                .contains("BUSY-CURRENT-VIEW")
+            {
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .expect("continuous output ready");
+        let producer = Arc::clone(&session);
+        let (prefix, _, _) = tokio::time::timeout(
+            Duration::from_secs(3),
+            tokio::task::spawn_blocking(move || producer.subscribe_screen(true)),
+        )
+        .await
+        .expect("redraw command cannot wait for the gated PTY reader")
+        .unwrap();
+        assert!(prefix.len() < 128);
+        session.kill_persistent();
+    }
+
     #[tokio::test]
     async fn tmux_forwards_ctrl_b_and_following_alt_m_to_foreground() {
         let socket = format!("muxlane-keys-test-{}-{}", std::process::id(), now_millis());

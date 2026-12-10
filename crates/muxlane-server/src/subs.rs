@@ -49,6 +49,7 @@ impl SubRegistry {
         data_gzip: bool,
         data_stream: bool,
         accept_term_diff: bool,
+        images: muxlane_term::KittyReplayState,
     ) {
         let ending = Arc::new(AtomicBool::new(false));
         let wake = Arc::new(Notify::new());
@@ -64,6 +65,7 @@ impl SubRegistry {
             data_gzip,
             data_stream,
             accept_term_diff,
+            images,
             Arc::clone(&ending),
             Arc::clone(&wake),
             self.me.clone(),
@@ -127,14 +129,18 @@ async fn forward(
     data_gzip: bool,
     data_stream: bool,
     accept_term_diff: bool,
+    mut images: muxlane_term::KittyReplayState,
     ending: Arc<AtomicBool>,
     wake: Arc<Notify>,
     registry: Option<Weak<Mutex<SubRegistry>>>,
 ) {
     let mut last_resync: Option<Instant> = None;
+    let mut needs_resync = false;
     let mut last_sent: Option<Instant> = None;
     let mut replay_id = 0u64;
     let mut stream = data_stream.then(muxlane_core::protocol::DataStreamEncoder::new);
+    let mut transfer = muxlane_term::KittyGraphicsScanner::new_tracker();
+    transfer.observe(&replay);
     // Keyframe + patch frames: only full-screen apps are safe to re-encode, which
     // `TermDiff` decides per chunk. The mirror is seeded from the same replay the
     // viewer gets, so both start from one screen.
@@ -166,15 +172,19 @@ async fn forward(
         }
         tokio::select! {
             _ = wake.notified() => {}
-            result = rx.recv() => match result {
+            result = async {
+                if needs_resync {
+                    Err(broadcast::error::RecvError::Lagged(0))
+                } else {
+                    rx.recv().await
+                }
+            } => match result {
                 Ok(bytes) => {
                     let mut batch = bytes.to_vec();
                     // A burst is one frame. Waiting would add latency to keystrokes and prompts.
-                    while batch.len() < 64 * 1024 {
-                        match rx.try_recv() {
-                            Ok(more) => batch.extend_from_slice(&more),
-                            Err(_) => break,
-                        }
+                    if !drain_ready(&mut rx, &mut batch) {
+                        needs_resync = true;
+                        continue;
                     }
                     // Cap the redraw rate at MIN_FRAME_INTERVAL. Only successive frames
                     // wait; the first frame after idle still goes out immediately.
@@ -182,19 +192,40 @@ async fn forward(
                         let elapsed = last.elapsed();
                         if elapsed < MIN_FRAME_INTERVAL {
                             tokio::time::sleep(MIN_FRAME_INTERVAL - elapsed).await;
-                            while batch.len() < 64 * 1024 {
-                                match rx.try_recv() {
-                                    Ok(more) => batch.extend_from_slice(&more),
-                                    Err(_) => break,
-                                }
+                            if !drain_ready(&mut rx, &mut batch) {
+                                needs_resync = true;
+                                continue;
                             }
                         }
                     }
                     last_sent = Some(Instant::now());
+                    let safe_start = !transfer.has_pending_transfer();
+                    if safe_start {
+                        let mut prefix = session.visible_image_prefix(&mut images);
+                        if !prefix.is_empty() {
+                            prefix.extend_from_slice(&batch);
+                            batch = prefix;
+                        }
+                    }
                     if let Some(diff) = diff.as_mut() {
                         let (cols, rows) = session.size();
                         diff.resize(cols, rows);
-                        batch = diff.feed(&batch).into_bytes();
+                        let frame = diff.feed(&batch);
+                        // Picture payloads and placeholders cannot be serialized as text patches.
+                        if safe_start && !session.has_graphics() {
+                            batch = frame.into_bytes();
+                        }
+                    }
+                    transfer.observe(&batch);
+                    if !safe_start && !transfer.has_pending_transfer() {
+                        let prefix = session.visible_image_prefix(&mut images);
+                        if !prefix.is_empty() {
+                            if let Some(diff) = diff.as_mut() {
+                                let _ = diff.feed(&prefix);
+                            }
+                            transfer.observe(&prefix);
+                            batch.extend_from_slice(&prefix);
+                        }
                     }
                     // A patch can be empty when the repaint changed nothing visible.
                     if batch.is_empty() {
@@ -224,6 +255,7 @@ async fn forward(
                     }
                 }
                 Err(broadcast::error::RecvError::Lagged(_)) => {
+                    needs_resync = true;
                     if let Some(last) = last_resync {
                         let elapsed = last.elapsed();
                         if elapsed < RESYNC_MIN_INTERVAL {
@@ -236,13 +268,16 @@ async fn forward(
                             }
                         }
                     }
-                    // 队列满/Lagged 不是可忽略条件：以完整 replay resync 重建无损边界。
-                    let (_snapshot, new_rx) = session.subscribe();
-                    let snapshot = session.resync_snapshot();
+                    // Reset and the fresh viewport share the new receiver's boundary.
+                    let (snapshot, new_rx, new_images) = session.subscribe_screen(true);
+                    images = new_images;
+                    transfer = muxlane_term::KittyGraphicsScanner::new_tracker();
+                    transfer.observe(&snapshot);
                     if let Some(diff) = diff.as_mut() {
                         diff.reset_and_feed(&snapshot, session.alt_screen());
                     }
                     rx = new_rx;
+                    needs_resync = false;
                     replay_id = replay_id.wrapping_add(1);
                     let sent = if replay_chunks {
                         send_replay_chunks(
@@ -280,6 +315,18 @@ async fn forward(
         }
     }
     cleanup(&sub_id, registry).await;
+}
+
+/// A lag discovered during coalescing invalidates the whole partial batch.
+fn drain_ready(rx: &mut broadcast::Receiver<Bytes>, batch: &mut Vec<u8>) -> bool {
+    while batch.len() < 64 * 1024 {
+        match rx.try_recv() {
+            Ok(more) => batch.extend_from_slice(&more),
+            Err(broadcast::error::TryRecvError::Lagged(_)) => return false,
+            Err(_) => break,
+        }
+    }
+    true
 }
 
 async fn send_replay_chunks(
@@ -449,6 +496,79 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn coalescing_reports_lag_instead_of_silently_skipping_output() {
+        let (tx, mut rx) = broadcast::channel(2);
+        for value in 0..3 {
+            tx.send(Bytes::from(vec![value])).unwrap();
+        }
+        let mut partial = b"earlier frame".to_vec();
+        assert!(
+            !drain_ready(&mut rx, &mut partial),
+            "caller must discard and resync"
+        );
+        assert_eq!(partial, b"earlier frame");
+    }
+
+    #[tokio::test]
+    async fn lazy_old_image_replay_waits_until_new_image_transfer_finishes() {
+        let agent = "lazy_image_boundary".to_string();
+        let session = spawn_session(
+            &agent,
+            r#"stty -echo
+printf '\033_Ga=t,f=100,i=1,m=0;b2xk\033\\\033_Ga=p,i=1,U=1,c=1,r=1;\033\\READY\r\n'
+sleep .2
+printf '\033_Ga=t,f=100,i=2,m=1;aGVs\033\\'
+sleep .2
+printf '\033[38;2;0;0;1m\U0010eeee\u0305\u0305\033[0m'
+sleep .2
+printf '\033_Gm=0;bG8=\033\\'
+sleep 2"#,
+        );
+        tokio::time::timeout(Duration::from_secs(2), async {
+            while !session
+                .replay_tail(256)
+                .windows(5)
+                .any(|bytes| bytes == b"READY")
+            {
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+        })
+        .await
+        .expect("cached old image ready");
+        let (_, rx) = session.subscribe();
+        let (tx, mut output) = mpsc::channel(32);
+        let registry = bound_registry();
+        registry.lock().await.add(
+            "lazy-images",
+            &agent,
+            tx,
+            rx,
+            Arc::clone(&session),
+            Bytes::new(),
+            false,
+            false,
+            false,
+            false,
+            true,
+            muxlane_term::KittyReplayState::default(),
+        );
+        let mut viewer = muxlane_term::KittyGraphicsScanner::new();
+        tokio::time::timeout(Duration::from_secs(4), async {
+            while viewer.image(1).is_none() || viewer.image(2).is_none() {
+                let message = output.recv().await.unwrap();
+                assert_eq!(message.event, muxlane_core::protocol::events::TERM_DATA);
+                let event: TermDataEvent = serde_json::from_value(message.params).unwrap();
+                viewer.observe(&muxlane_core::protocol::b64_decode(&event.data_b64).unwrap());
+            }
+        })
+        .await
+        .expect("both images survive lazy replay with diff negotiation enabled");
+        assert_eq!(viewer.image(1).unwrap().bytes, b"old");
+        assert_eq!(viewer.image(2).unwrap().bytes, b"hello");
+        session.kill();
+    }
+
+    #[tokio::test]
     async fn forwarder_delivers_all_frames_in_order() {
         let agent = "shell_burst".to_string();
         let session = spawn_session(&agent, "sleep 2");
@@ -467,6 +587,7 @@ mod tests {
             false,
             false,
             false,
+            muxlane_term::KittyReplayState::default(),
         );
 
         for byte in 0..64u32 {
@@ -508,6 +629,7 @@ mod tests {
             false,
             false,
             false,
+            muxlane_term::KittyReplayState::default(),
         );
 
         // 等 replay 包含 RESYNC-MARK，然后灌 20 条（容量 8 → 必 Lagged）。
@@ -567,6 +689,7 @@ mod tests {
             false,
             false,
             false,
+            muxlane_term::KittyReplayState::default(),
         );
 
         // Lagged #1：本地 tap 溢出（sink 容量 8，不读 → 转发阻住 → tap 溢出）。
@@ -633,6 +756,7 @@ mod tests {
             false,
             false,
             false,
+            muxlane_term::KittyReplayState::default(),
         );
 
         registry.lock().await.mark_agent_exit(&agent);

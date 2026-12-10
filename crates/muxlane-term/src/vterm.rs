@@ -4,8 +4,9 @@ use alacritty_terminal::grid::{Dimensions, Scroll};
 use alacritty_terminal::index::{Column, Line, Point, Side};
 use alacritty_terminal::selection::{Selection, SelectionType};
 use alacritty_terminal::term::cell::Flags;
-use alacritty_terminal::term::{Term, TermDamage, TermMode};
+use alacritty_terminal::term::{Config as TermConfig, Term, TermDamage, TermMode};
 use alacritty_terminal::vte::ansi::{Color, NamedColor, Processor, Rgb};
+use std::collections::HashSet;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard};
 
@@ -43,6 +44,7 @@ struct VTermInner {
     term: Term<ClipboardBridge>,
     parser: Processor,
     kitty: KittyGraphicsScanner,
+    kitty_fallback: Option<u32>,
     cached: Option<Arc<RenderSnapshot>>,
     damage: ContentDamage,
 }
@@ -263,9 +265,30 @@ impl VTerm {
         Self::new_with_clipboard(cols, rows).0
     }
 
+    /// Host-only visible-grid mirror; feed output with Kitty image payloads stripped.
+    pub fn new_screen(cols: u16, rows: u16) -> Self {
+        Self::new_with_config(
+            cols,
+            rows,
+            TermConfig {
+                scrolling_history: 0,
+                ..Default::default()
+            },
+        )
+        .0
+    }
+
     pub fn new_with_clipboard(
         cols: u16,
         rows: u16,
+    ) -> (Self, mpsc::UnboundedReceiver<TermSideEffect>) {
+        Self::new_with_config(cols, rows, TermConfig::default())
+    }
+
+    fn new_with_config(
+        cols: u16,
+        rows: u16,
+        config: TermConfig,
     ) -> (Self, mpsc::UnboundedReceiver<TermSideEffect>) {
         let size = TermDim {
             columns: cols as usize,
@@ -279,7 +302,7 @@ impl VTerm {
         let silent = Arc::new(AtomicBool::new(false));
         let default_colors = Arc::new(Mutex::new([0xd7dae0ff, 0x181a1fff, 0x3d6cd8ff]));
         let term = Term::new(
-            Default::default(),
+            config,
             &size,
             ClipboardBridge {
                 tx,
@@ -294,6 +317,7 @@ impl VTerm {
                     term,
                     parser: Processor::new(),
                     kitty: KittyGraphicsScanner::new(),
+                    kitty_fallback: None,
                     cached: None,
                     damage: ContentDamage::Full,
                 })),
@@ -422,7 +446,7 @@ impl VTerm {
             }
         };
         let damage = std::mem::replace(&mut guard.damage, ContentDamage::None);
-        let fallback_id = guard.kitty.latest_placement_id();
+        let fallback_id = guard.kitty.latest_placement_id().or(guard.kitty_fallback);
         let need_full = guard.cached.is_none()
             || matches!(damage, ContentDamage::Full)
             || guard.cached.as_ref().is_some_and(|c| {
@@ -447,6 +471,27 @@ impl VTerm {
         }
         guard.cached = Some(Arc::clone(&snap));
         snap
+    }
+
+    /// Image IDs present in the current viewport, excluding off-screen cells.
+    pub fn visible_image_ids(&self) -> HashSet<u32> {
+        self.render_snapshot()
+            .rows
+            .iter()
+            .flat_map(|row| row.runs.iter())
+            .filter_map(|run| run.image.map(|image| image.image_id))
+            .collect()
+    }
+
+    /// Host placement metadata used only when this terminal has no placement of its own.
+    pub fn set_kitty_fallback(&self, id: Option<u32>) {
+        if let Some(mut guard) = self.lock_inner() {
+            if guard.kitty_fallback != id {
+                guard.kitty_fallback = id;
+                guard.cached = None;
+                guard.damage = ContentDamage::Full;
+            }
+        }
     }
 
     pub fn begin_selection(&self, line: i32, col: usize, right: bool) {
@@ -1271,6 +1316,27 @@ mod scrollback_tests {
     use super::*;
 
     #[test]
+    fn screen_mirror_has_no_scrollback_even_after_resize() {
+        let screen = VTerm::new_screen(8, 2);
+        let normal = VTerm::new(8, 2);
+        let (clipboard, _effects) = VTerm::new_with_clipboard(8, 2);
+        for term in [&screen, &normal, &clipboard] {
+            term.feed_silent(b"one\r\ntwo\r\nthree\r\n");
+        }
+        assert_eq!(screen.scroll_metrics(), (0, 0));
+        assert!(!screen.scroll_display(1));
+        assert!(normal.history_len() > 0);
+        assert!(clipboard.history_len() > 0);
+
+        screen.resize(6, 1);
+        screen.feed_silent(b"four\r\nfive\r\n");
+        assert_eq!(screen.scroll_metrics(), (0, 0));
+        screen.feed_silent(b"\x1b[?1049hother\r\n\x1b[?1049lmore\r\n");
+        assert_eq!(screen.scroll_metrics(), (0, 0));
+        assert_eq!(screen.render_snapshot().lines, 1);
+    }
+
+    #[test]
     fn scrolling_output_accumulates_history() {
         let vterm = VTerm::new(80, 24);
         for i in 0..200 {
@@ -1293,6 +1359,60 @@ mod kitty_placeholder_tests {
         let mut s = String::from(KITTY_PLACEHOLDER);
         s.extend(diacritics.iter());
         s
+    }
+
+    #[test]
+    fn visible_image_ids_deduplicate_and_follow_clear_and_scroll() {
+        let line = format!(
+            "\x1b[38;5;42m{}{}\x1b[38;5;7m{}\x1b[0m",
+            placeholder(&['\u{0305}', '\u{0305}']),
+            placeholder(&['\u{0305}', '\u{030D}']),
+            placeholder(&['\u{0305}', '\u{0305}']),
+        );
+        for term in [VTerm::new_screen(8, 2), VTerm::new(8, 2)] {
+            term.feed_silent(line.as_bytes());
+            assert_eq!(term.visible_image_ids(), HashSet::from([7, 42]));
+            assert!(term.kitty_image(42).is_none());
+
+            term.feed_silent(b"\x1b[2J\x1b[H");
+            assert!(term.visible_image_ids().is_empty());
+            term.feed_silent(line.as_bytes());
+            term.feed_silent(b"\r\ntext\r\ntext");
+            assert!(term.visible_image_ids().is_empty());
+        }
+    }
+
+    #[test]
+    fn external_fallback_changes_invalidate_cached_images_and_damage() {
+        let term = VTerm::new_screen(8, 2);
+        term.feed_silent(placeholder(&['\u{0305}', '\u{0305}']).as_bytes());
+        let original = term.render_snapshot();
+        assert!(term.visible_image_ids().is_empty());
+        assert!(!term.has_pending_damage());
+
+        for id in [Some(42), Some(7), None] {
+            term.set_kitty_fallback(id);
+            assert!(term.has_pending_damage());
+            let snapshot = term.render_snapshot();
+            assert!(!Arc::ptr_eq(&original, &snapshot));
+            assert_eq!(term.visible_image_ids(), id.into_iter().collect());
+            assert!(!term.has_pending_damage());
+
+            term.set_kitty_fallback(id);
+            assert!(!term.has_pending_damage());
+            assert!(Arc::ptr_eq(&snapshot, &term.render_snapshot()));
+        }
+    }
+
+    #[test]
+    fn scanner_placement_takes_priority_over_external_fallback() {
+        let term = VTerm::new(8, 2);
+        term.set_kitty_fallback(Some(7));
+        term.feed(b"\x1b_Ga=p,i=42,U=1,c=1,r=1,q=2;\x1b\\");
+        term.feed(placeholder(&['\u{0305}', '\u{0305}']).as_bytes());
+        assert_eq!(term.visible_image_ids(), HashSet::from([42]));
+        term.set_kitty_fallback(Some(9));
+        assert_eq!(term.visible_image_ids(), HashSet::from([42]));
     }
 
     /// 直接搭 kitty 官方文档里的 2x2 示例（image id 42，256 色模式）。

@@ -6,7 +6,7 @@ mod session;
 mod vterm;
 
 pub use diff::{DiffFrame, TermDiff};
-pub use kitty_graphics::{KittyGraphicsScanner, StoredImage};
+pub use kitty_graphics::{KittyGraphicsScanner, KittyReplayState, StoredImage};
 pub use replay::ReplayBuffer;
 pub use session::{default_shell_program, LaunchCfg, PtySession, SessionEvent};
 pub use vterm::{

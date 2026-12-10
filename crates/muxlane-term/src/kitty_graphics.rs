@@ -9,12 +9,13 @@
 //!
 //! ponytail: 只支持 `f=24/32/100`、单地址空间 image id（`i=`），不处理 `I=`（image number）、
 //! 动画帧；这些用得少，真需要再加。
-use std::collections::{HashMap, VecDeque};
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::sync::Arc;
 
 /// 单个会话最多保留的缓存图片数与总原始字节上限（防长时间运行内存膨胀）。
 const MAX_CACHED_IMAGES: usize = 24;
 const MAX_CACHED_IMAGE_BYTES: usize = 8 * 1024 * 1024;
+const MAX_TRACKER_HEADER_BYTES: usize = 4096;
 
 /// 已完整接收并解码的一张图片。
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -27,6 +28,14 @@ pub struct StoredImage {
     pub height: Option<u32>,
     /// 解码后的原始字节（PNG 编码，或 RGB/RGBA 像素数据）。
     pub bytes: Vec<u8>,
+}
+
+/// 单个订阅者已补发的图片与虚拟占位尺寸；新订阅或客户端丢失缓存时重建。
+#[derive(Debug, Default)]
+pub struct KittyReplayState {
+    sent: HashMap<u32, (Arc<StoredImage>, Option<(u32, u32)>)>,
+    /// Some：订阅边界前尚未补发的版本；之后的新版本由连续 raw 流送达。
+    initial: Option<HashMap<u32, Arc<StoredImage>>>,
 }
 
 #[derive(Debug, Default)]
@@ -55,6 +64,10 @@ enum ScanState {
 /// 状态机必须能在调用之间保留“正处于 APC 中间”这件事。
 pub struct KittyGraphicsScanner {
     state: ScanState,
+    tracker_mode: bool,
+    tracker_payload: bool,
+    /// 超长 header 无法可靠判定分片边界，直到重置 tracker 前保守地保持 pending。
+    tracker_overflow: bool,
     apc_buf: Vec<u8>,
     interleave_buf: Vec<u8>,
     pending: HashMap<u32, PendingImage>,
@@ -65,6 +78,8 @@ pub struct KittyGraphicsScanner {
     total_image_bytes: usize,
     /// image id -> 虚拟占位的总列数/总行数（`U=1,c=,r=`）。渲染时把整张图按这个网格切块。
     placements: HashMap<u32, (u32, u32)>,
+    /// 建过直接占位的图片；没有坐标信息，供订阅者回退到旧的有界回放。
+    direct_placements: HashSet<u32>,
     /// 最近一次建虚拟占位的 image id：tmux copy-mode 选区会改掉占位符 cell 的前景色，
     /// 渲染端解不出 id 时用它兜底（同一屏幕通常只有一张图）。
     last_placement: Option<u32>,
@@ -80,6 +95,9 @@ impl KittyGraphicsScanner {
     pub fn new() -> Self {
         Self {
             state: ScanState::Normal,
+            tracker_mode: false,
+            tracker_payload: false,
+            tracker_overflow: false,
             apc_buf: Vec::new(),
             interleave_buf: Vec::new(),
             pending: HashMap::new(),
@@ -88,13 +106,22 @@ impl KittyGraphicsScanner {
             image_order: VecDeque::new(),
             total_image_bytes: 0,
             placements: HashMap::new(),
+            direct_placements: HashSet::new(),
             last_placement: None,
+        }
+    }
+
+    /// 仅用 observe/has_pending_transfer 跟踪已发送字节的边界，不保留或解码像素。
+    pub fn new_tracker() -> Self {
+        Self {
+            tracker_mode: true,
+            ..Self::new()
         }
     }
 
     /// 扫描输入字节，摘掉 Kitty 图片 APC 序列，返回剩余字节（原样顺序，交给 vte 处理）。
     pub fn process(&mut self, input: &[u8]) -> Vec<u8> {
-        let mut out = Vec::with_capacity(input.len());
+        let mut out = Vec::with_capacity(if self.tracker_mode { 0 } else { input.len() });
         for &b in input {
             match self.state {
                 ScanState::Normal => {
@@ -107,6 +134,7 @@ impl KittyGraphicsScanner {
                 ScanState::Esc => {
                     if b == b'_' {
                         self.apc_buf.clear();
+                        self.tracker_payload = false;
                         self.state = ScanState::Apc;
                     } else if b == 0x1b {
                         // 连续两个 ESC：前一个不是 APC 引导符，原样吐出，留在 Esc 状态重新判断。
@@ -121,7 +149,7 @@ impl KittyGraphicsScanner {
                     if b == 0x1b {
                         self.state = ScanState::ApcEsc;
                     } else {
-                        self.apc_buf.push(b);
+                        self.push_apc_byte(b);
                     }
                 }
                 ScanState::ApcEsc => {
@@ -145,8 +173,8 @@ impl KittyGraphicsScanner {
                             out.push(b);
                             self.state = ScanState::Apc;
                         } else {
-                            self.apc_buf.push(0x1b);
-                            self.apc_buf.push(b);
+                            self.push_apc_byte(0x1b);
+                            self.push_apc_byte(b);
                             self.state = ScanState::Apc;
                         }
                     }
@@ -158,6 +186,9 @@ impl KittyGraphicsScanner {
                     self.state = ScanState::Apc;
                 }
                 ScanState::ApcInterleaved(kind) => {
+                    if self.tracker_mode && self.interleave_buf.len() == 2 {
+                        self.interleave_buf.remove(0);
+                    }
                     self.interleave_buf.push(b);
                     let done = match kind {
                         // CSI：参数/中间字节 0x20..=0x3F，终止字节 0x40..=0x7E。
@@ -181,6 +212,20 @@ impl KittyGraphicsScanner {
         out
     }
 
+    fn push_apc_byte(&mut self, byte: u8) {
+        if self.tracker_mode {
+            if self.tracker_payload {
+                return;
+            }
+            if self.apc_buf.len() == MAX_TRACKER_HEADER_BYTES {
+                self.tracker_overflow = true;
+                return;
+            }
+            self.tracker_payload = byte == b';';
+        }
+        self.apc_buf.push(byte);
+    }
+
     pub fn image_count(&self) -> usize {
         self.images.len()
     }
@@ -200,6 +245,38 @@ impl KittyGraphicsScanner {
         self.last_placement
     }
 
+    /// 缓存图片曾有直接占位，无法仅凭 Unicode 占位符判断可见性。
+    pub fn has_direct_placements(&self) -> bool {
+        self.direct_placements
+            .iter()
+            .any(|id| self.images.contains_key(id))
+    }
+
+    /// 不在 APC 或分片传输中间切换订阅，否则新订阅者会缺少图片前半段。
+    pub fn has_pending_transfer(&self) -> bool {
+        self.state != ScanState::Normal || !self.pending.is_empty() || self.tracker_overflow
+    }
+
+    /// 在订阅原子边界捕获缓存；此后所有 raw 输出须连续送达该订阅者。
+    /// true 表示首屏前缀已包含整个图片缓存，false 则按可见性补发旧图片。
+    pub fn replay_state(&self, replay_included_images: bool) -> KittyReplayState {
+        if replay_included_images {
+            KittyReplayState {
+                sent: self
+                    .images
+                    .iter()
+                    .map(|(&id, img)| (id, (Arc::clone(img), self.placement_size(id))))
+                    .collect(),
+                initial: Some(HashMap::new()),
+            }
+        } else {
+            KittyReplayState {
+                sent: HashMap::new(),
+                initial: Some(self.images.clone()),
+            }
+        }
+    }
+
     /// 旁路观察 PTY 输出流，记录图片与虚拟占位供回放/重连补发。
     pub fn observe(&mut self, input: &[u8]) {
         let _ = self.process(input);
@@ -208,51 +285,99 @@ impl KittyGraphicsScanner {
     /// 把当前缓存的 Kitty 图片与虚拟占位尺寸重新编码成纯净的 APC 前缀序列，
     /// 供晚到的订阅者（切换标签页、重连、resync）在收到屏幕占位符前恢复像素。
     pub fn replay_prefix(&self) -> Vec<u8> {
-        use base64::Engine;
-        if self.image_order.is_empty() {
-            return Vec::new();
-        }
         let mut out = Vec::new();
         for &id in &self.image_order {
             let Some(img) = self.images.get(&id) else {
                 continue;
             };
-            let b64 = base64::engine::general_purpose::STANDARD.encode(&img.bytes);
-            let mut header = format!("a=t,f={},i={},q=2", img.format, id);
-            if let Some(w) = img.width {
-                header.push_str(&format!(",s={w}"));
-            }
-            if let Some(h) = img.height {
-                header.push_str(&format!(",v={h}"));
-            }
-            let bytes_b64 = b64.as_bytes();
-            let chunk_size = 4096;
-            if bytes_b64.is_empty() {
-                out.extend_from_slice(format!("\x1b_G{header},m=0;\x1b\\").as_bytes());
-            } else {
-                let mut offset = 0;
-                let mut first = true;
-                while offset < bytes_b64.len() {
-                    let end = (offset + chunk_size).min(bytes_b64.len());
-                    let more = if end < bytes_b64.len() { 1 } else { 0 };
-                    if first {
-                        out.extend_from_slice(format!("\x1b_G{header},m={more};").as_bytes());
-                        first = false;
-                    } else {
-                        out.extend_from_slice(format!("\x1b_Gm={more};").as_bytes());
-                    }
-                    out.extend_from_slice(&bytes_b64[offset..end]);
-                    out.extend_from_slice(b"\x1b\\");
-                    offset = end;
+            self.append_replay_image(id, img, &mut out);
+        }
+        out
+    }
+
+    /// 只补发当前可见且尚未发送、像素 Arc 已替换或虚拟占位尺寸已变化的图片。
+    /// replay_state 创建的订阅状态会跳过已由后续 raw 流送达的版本。
+    pub fn replay_missing(&self, visible: &HashSet<u32>, state: &mut KittyReplayState) -> Vec<u8> {
+        state.sent.retain(|id, (sent, _)| {
+            self.images
+                .get(id)
+                .is_some_and(|img| Arc::ptr_eq(sent, img))
+        });
+        if let Some(initial) = state.initial.as_mut() {
+            initial.retain(|id, img| {
+                self.images
+                    .get(id)
+                    .is_some_and(|current| Arc::ptr_eq(img, current))
+            });
+            for (&id, img) in &self.images {
+                if !initial.contains_key(&id) {
+                    state
+                        .sent
+                        .insert(id, (Arc::clone(img), self.placement_size(id)));
                 }
             }
-            if let Some(&(cols, rows)) = self.placements.get(&id) {
-                out.extend_from_slice(
-                    format!("\x1b_Ga=p,i={id},U=1,c={cols},r={rows},q=2;\x1b\\").as_bytes(),
-                );
+        }
+        let mut out = Vec::new();
+        for &id in &self.image_order {
+            if !visible.contains(&id) {
+                continue;
+            }
+            let Some(img) = self.images.get(&id) else {
+                continue;
+            };
+            let placement = self.placement_size(id);
+            if state
+                .sent
+                .get(&id)
+                .is_some_and(|(_, sent_placement)| *sent_placement == placement)
+            {
+                continue;
+            }
+            self.append_replay_image(id, img, &mut out);
+            state.sent.insert(id, (Arc::clone(img), placement));
+            if let Some(initial) = state.initial.as_mut() {
+                initial.remove(&id);
             }
         }
         out
+    }
+
+    fn append_replay_image(&self, id: u32, img: &StoredImage, out: &mut Vec<u8>) {
+        use base64::Engine;
+        let b64 = base64::engine::general_purpose::STANDARD.encode(&img.bytes);
+        let mut header = format!("a=t,f={},i={},q=2", img.format, id);
+        if let Some(w) = img.width {
+            header.push_str(&format!(",s={w}"));
+        }
+        if let Some(h) = img.height {
+            header.push_str(&format!(",v={h}"));
+        }
+        let bytes_b64 = b64.as_bytes();
+        let chunk_size = 4096;
+        if bytes_b64.is_empty() {
+            out.extend_from_slice(format!("\x1b_G{header},m=0;\x1b\\").as_bytes());
+        } else {
+            let mut offset = 0;
+            let mut first = true;
+            while offset < bytes_b64.len() {
+                let end = (offset + chunk_size).min(bytes_b64.len());
+                let more = if end < bytes_b64.len() { 1 } else { 0 };
+                if first {
+                    out.extend_from_slice(format!("\x1b_G{header},m={more};").as_bytes());
+                    first = false;
+                } else {
+                    out.extend_from_slice(format!("\x1b_Gm={more};").as_bytes());
+                }
+                out.extend_from_slice(&bytes_b64[offset..end]);
+                out.extend_from_slice(b"\x1b\\");
+                offset = end;
+            }
+        }
+        if let Some(&(cols, rows)) = self.placements.get(&id) {
+            out.extend_from_slice(
+                format!("\x1b_Ga=p,i={id},U=1,c={cols},r={rows},q=2;\x1b\\").as_bytes(),
+            );
+        }
     }
 
     fn insert_cached_image(&mut self, id: u32, image: StoredImage) {
@@ -271,10 +396,10 @@ impl KittyGraphicsScanner {
                 break;
             };
             if let Some(evicted) = self.images.remove(&evict_id) {
-                self.total_image_bytes =
-                    self.total_image_bytes.saturating_sub(evicted.bytes.len());
+                self.total_image_bytes = self.total_image_bytes.saturating_sub(evicted.bytes.len());
             }
             self.placements.remove(&evict_id);
+            self.direct_placements.remove(&evict_id);
             if self.last_placement == Some(evict_id) {
                 self.last_placement = None;
             }
@@ -304,6 +429,21 @@ impl KittyGraphicsScanner {
         let explicit_id: Option<u32> = fields.get("i").and_then(|v| v.parse().ok());
         let action = fields.get("a").copied().unwrap_or("t");
 
+        if self.tracker_mode {
+            if matches!(action, "t" | "T") {
+                if let Some(id) = explicit_id.or(self.current_id) {
+                    let more = fields.get("m") == Some(&"1");
+                    self.current_id = if more { Some(id) } else { None };
+                    if more {
+                        self.pending.entry(id).or_default();
+                    } else {
+                        self.pending.remove(&id);
+                    }
+                }
+            }
+            return;
+        }
+
         if action == "d" {
             let del = fields.get("d").copied().unwrap_or("a");
             match del {
@@ -312,6 +452,7 @@ impl KittyGraphicsScanner {
                     self.image_order.clear();
                     self.total_image_bytes = 0;
                     self.placements.clear();
+                    self.direct_placements.clear();
                     self.last_placement = None;
                 }
                 "i" | "I" => {
@@ -322,6 +463,7 @@ impl KittyGraphicsScanner {
                         }
                         self.image_order.retain(|&existing| existing != id);
                         self.placements.remove(&id);
+                        self.direct_placements.remove(&id);
                         if self.last_placement == Some(id) {
                             self.last_placement = None;
                         }
@@ -333,6 +475,12 @@ impl KittyGraphicsScanner {
         }
 
         let target_id = explicit_id.or(self.current_id);
+
+        if matches!(action, "T" | "p") && fields.get("U") != Some(&"1") {
+            if let Some(id) = target_id {
+                self.direct_placements.insert(id);
+            }
+        }
 
         // 建虚拟占位（U=1）时带的 c=/r= 是这张图在网格里的总列数/总行数，渲染时用它
         // 把整张图切成 cols*rows 个格子。可以和传输合并成一条命令，也可以单独发（a=p）。
@@ -423,6 +571,11 @@ mod tests {
 
     fn kitty_seq(control: &str, payload: &str) -> Vec<u8> {
         format!("\x1b_G{control};{payload}\x1b\\").into_bytes()
+    }
+
+    fn cache_test_image(scanner: &mut KittyGraphicsScanner, id: u32, bytes: &[u8]) {
+        let payload = base64::Engine::encode(&base64::engine::general_purpose::STANDARD, bytes);
+        scanner.observe(&kitty_seq(&format!("a=t,f=100,i={id}"), &payload));
     }
 
     #[test]
@@ -609,6 +762,497 @@ mod tests {
         let out = scanner.process(&input);
         assert_eq!(out, b"\x1b(B\x1b7done");
         assert_eq!(scanner.image(15).unwrap().bytes, b"charset-ok");
+    }
+
+    #[test]
+    fn replay_missing_sends_only_visible_images_in_cache_order() {
+        let mut server = KittyGraphicsScanner::new();
+        for id in [30, 10, 20] {
+            cache_test_image(&mut server, id, b"private-test-pixels");
+        }
+        server.observe(&kitty_seq("a=p,U=1,i=30,c=2,r=3", ""));
+        let visible = HashSet::from([20, 999, 30]);
+        let mut state = KittyReplayState::default();
+        let prefix = server.replay_missing(&visible, &mut state);
+        let mut client = KittyGraphicsScanner::new();
+        assert!(client.process(&prefix).is_empty());
+        assert_eq!(client.image_order, VecDeque::from([30, 20]));
+        assert_eq!(client.placement_size(30), Some((2, 3)));
+        assert!(client.image(10).is_none());
+        assert_eq!(state.sent.len(), 2);
+        assert!(server.replay_missing(&visible, &mut state).is_empty());
+        assert_eq!(
+            server.replay_missing(&visible, &mut KittyReplayState::default()),
+            prefix,
+            "each subscriber needs its own replay state"
+        );
+    }
+
+    #[test]
+    fn replay_missing_defers_offscreen_images_and_keeps_sent_images_on_scroll() {
+        let mut server = KittyGraphicsScanner::new();
+        cache_test_image(&mut server, 1, b"first");
+        cache_test_image(&mut server, 2, b"scrollback");
+        let mut state = KittyReplayState::default();
+        assert!(server
+            .replay_missing(&HashSet::new(), &mut state)
+            .is_empty());
+        assert!(state.sent.is_empty());
+
+        let mut client = KittyGraphicsScanner::new();
+        client.observe(&server.replay_missing(&HashSet::from([1]), &mut state));
+        assert_eq!(client.image(1).unwrap().bytes, b"first");
+        assert!(client.image(2).is_none());
+        assert!(!state.sent.contains_key(&2));
+        assert!(server
+            .replay_missing(&HashSet::new(), &mut state)
+            .is_empty());
+        client.observe(&server.replay_missing(&HashSet::from([2]), &mut state));
+        assert_eq!(client.image(2).unwrap().bytes, b"scrollback");
+        assert!(server
+            .replay_missing(&HashSet::from([1, 2]), &mut state)
+            .is_empty());
+    }
+
+    #[test]
+    fn replay_missing_resends_replaced_arcs_and_releases_old_offscreen_pixels() {
+        let mut server = KittyGraphicsScanner::new();
+        cache_test_image(&mut server, 1, b"same-pixels");
+        let visible = HashSet::from([1]);
+        let mut state = KittyReplayState::default();
+        let first = server.replay_missing(&visible, &mut state);
+        cache_test_image(&mut server, 1, b"same-pixels");
+        assert_eq!(server.replay_missing(&visible, &mut state), first);
+        assert!(server.replay_missing(&visible, &mut state).is_empty());
+
+        let previous = Arc::downgrade(&server.image(1).unwrap());
+        cache_test_image(&mut server, 1, b"updated-pixels");
+        assert!(server
+            .replay_missing(&HashSet::new(), &mut state)
+            .is_empty());
+        assert!(previous.upgrade().is_none());
+        assert!(state.sent.is_empty());
+        let mut client = KittyGraphicsScanner::new();
+        client.observe(&server.replay_missing(&visible, &mut state));
+        assert_eq!(client.image(1).unwrap().bytes, b"updated-pixels");
+        assert!(server.replay_missing(&visible, &mut state).is_empty());
+    }
+
+    #[test]
+    fn replay_missing_resends_when_placement_is_added_or_resized() {
+        let mut server = KittyGraphicsScanner::new();
+        cache_test_image(&mut server, 1, b"pixels");
+        let image = server.image(1).unwrap();
+        let visible = HashSet::from([1]);
+        let mut state = KittyReplayState::default();
+        assert!(!server.replay_missing(&visible, &mut state).is_empty());
+        for (cols, rows) in [(2, 3), (4, 3), (4, 5)] {
+            let placement = kitty_seq(&format!("a=p,U=1,i=1,c={cols},r={rows}"), "");
+            server.observe(&placement);
+            let prefix = server.replay_missing(&visible, &mut state);
+            assert!(!prefix.is_empty());
+            assert_eq!(prefix, server.replay_prefix());
+            assert!(Arc::ptr_eq(&image, &server.image(1).unwrap()));
+            let mut client = KittyGraphicsScanner::new();
+            client.observe(&prefix);
+            assert_eq!(client.placement_size(1), Some((cols, rows)));
+            server.observe(&placement);
+            assert!(server.replay_missing(&visible, &mut state).is_empty());
+        }
+    }
+
+    #[test]
+    fn replay_missing_discards_deleted_ids_and_replays_reused_ids() {
+        let mut server = KittyGraphicsScanner::new();
+        cache_test_image(&mut server, 1, b"one");
+        cache_test_image(&mut server, 2, b"two");
+        let old_one = Arc::downgrade(&server.image(1).unwrap());
+        let old_two = Arc::downgrade(&server.image(2).unwrap());
+        let mut state = KittyReplayState::default();
+        server.replay_missing(&HashSet::from([1, 2]), &mut state);
+        server.observe(&kitty_seq("a=d,d=I,i=1", ""));
+        assert!(server
+            .replay_missing(&HashSet::new(), &mut state)
+            .is_empty());
+        assert!(old_one.upgrade().is_none());
+        assert!(!state.sent.contains_key(&1));
+        assert!(state.sent.contains_key(&2));
+        cache_test_image(&mut server, 1, b"one");
+        assert!(!server
+            .replay_missing(&HashSet::from([1]), &mut state)
+            .is_empty());
+        server.observe(&kitty_seq("a=d,d=a", ""));
+        assert!(server
+            .replay_missing(&HashSet::new(), &mut state)
+            .is_empty());
+        assert!(state.sent.is_empty());
+        assert!(old_two.upgrade().is_none());
+    }
+
+    #[test]
+    fn replay_missing_discards_count_evictions() {
+        let mut server = KittyGraphicsScanner::new();
+        cache_test_image(&mut server, 1, b"evicted");
+        let old_image = Arc::downgrade(&server.image(1).unwrap());
+        let mut state = KittyReplayState::default();
+        server.replay_missing(&HashSet::from([1]), &mut state);
+        for id in 2..=MAX_CACHED_IMAGES as u32 + 1 {
+            cache_test_image(&mut server, id, b"new");
+        }
+        assert!(server.image(1).is_none());
+        assert!(server
+            .replay_missing(&HashSet::from([1]), &mut state)
+            .is_empty());
+        assert!(state.sent.is_empty());
+        assert!(old_image.upgrade().is_none());
+        cache_test_image(&mut server, 1, b"evicted");
+        assert!(!server
+            .replay_missing(&HashSet::from([1]), &mut state)
+            .is_empty());
+    }
+
+    #[test]
+    fn replay_missing_and_direct_tracking_discard_byte_evictions() {
+        let mut server = KittyGraphicsScanner::new();
+        cache_test_image(&mut server, 1, b"evicted");
+        server.observe(&kitty_seq("a=p,i=1", ""));
+        let old_image = Arc::downgrade(&server.image(1).unwrap());
+        let mut state = KittyReplayState::default();
+        server.replay_missing(&HashSet::from([1]), &mut state);
+        server.insert_cached_image(
+            2,
+            StoredImage {
+                format: 100,
+                width: None,
+                height: None,
+                bytes: vec![0; MAX_CACHED_IMAGE_BYTES + 1],
+            },
+        );
+        assert!(server.image(1).is_none());
+        assert!(!server.has_direct_placements());
+        assert!(!server.direct_placements.contains(&1));
+        assert!(server
+            .replay_missing(&HashSet::new(), &mut state)
+            .is_empty());
+        assert!(state.sent.is_empty());
+        assert!(old_image.upgrade().is_none());
+    }
+
+    #[test]
+    fn replay_missing_uses_prefix_encoding_for_rgb_empty_and_chunked_images() {
+        let mut server = KittyGraphicsScanner::new();
+        server.observe(&kitty_seq("a=t,f=24,i=1,s=1,v=1", "AAEC"));
+        cache_test_image(&mut server, 2, b"");
+        cache_test_image(&mut server, 3, &vec![0xab; 9000]);
+        let visible = HashSet::from([1, 2, 3]);
+        let prefix = server.replay_prefix();
+        assert!(prefix.starts_with(
+            b"\x1b_Ga=t,f=24,i=1,q=2,s=1,v=1,m=0;AAEC\x1b\\\x1b_Ga=t,f=100,i=2,q=2,m=0;\x1b\\"
+        ));
+        assert_eq!(
+            server.replay_missing(&visible, &mut KittyReplayState::default()),
+            prefix
+        );
+        let mut client = KittyGraphicsScanner::new();
+        assert!(client.process(&prefix).is_empty());
+        for id in visible {
+            assert_eq!(client.image(id), server.image(id));
+        }
+    }
+
+    #[test]
+    fn stream_replay_skips_new_raw_images_and_replaced_versions() {
+        for included in [false, true] {
+            let mut server = KittyGraphicsScanner::new();
+            cache_test_image(&mut server, 1, b"old");
+            let mut state = server.replay_state(included);
+            cache_test_image(&mut server, 2, b"new-raw-image");
+            cache_test_image(&mut server, 1, b"old");
+            let visible = HashSet::from([1, 2]);
+            assert!(server.replay_missing(&visible, &mut state).is_empty());
+            for id in &visible {
+                assert!(Arc::ptr_eq(
+                    &state.sent.get(id).unwrap().0,
+                    &server.image(*id).unwrap()
+                ));
+            }
+            cache_test_image(&mut server, 1, b"new-raw-version");
+            server.observe(&kitty_seq("a=p,U=1,i=1,c=4,r=2", ""));
+            assert!(server.replay_missing(&visible, &mut state).is_empty());
+            assert_eq!(state.sent.get(&1).unwrap().1, Some((4, 2)));
+            assert!(state.initial.as_ref().unwrap().is_empty());
+        }
+    }
+
+    #[test]
+    fn stream_replay_defers_initial_offscreen_images_until_first_visible() {
+        let mut server = KittyGraphicsScanner::new();
+        cache_test_image(&mut server, 1, b"first");
+        cache_test_image(&mut server, 2, b"scrollback");
+        let mut state = server.replay_state(false);
+        assert!(server
+            .replay_missing(&HashSet::new(), &mut state)
+            .is_empty());
+        assert!(state.sent.is_empty());
+        cache_test_image(&mut server, 3, b"raw");
+        assert!(server
+            .replay_missing(&HashSet::from([3]), &mut state)
+            .is_empty());
+        let mut client = KittyGraphicsScanner::new();
+        client.observe(&server.replay_missing(&HashSet::from([1]), &mut state));
+        assert_eq!(client.image(1).unwrap().bytes, b"first");
+        assert!(client.image(2).is_none());
+        assert!(state.initial.as_ref().unwrap().contains_key(&2));
+        assert!(!state.initial.as_ref().unwrap().contains_key(&1));
+        assert!(server
+            .replay_missing(&HashSet::new(), &mut state)
+            .is_empty());
+        client.observe(&server.replay_missing(&HashSet::from([2]), &mut state));
+        assert_eq!(client.image(2).unwrap().bytes, b"scrollback");
+        assert!(state.initial.as_ref().unwrap().is_empty());
+        assert!(server
+            .replay_missing(&HashSet::from([1, 2, 3]), &mut state)
+            .is_empty());
+        server.observe(&kitty_seq("a=p,U=1,i=1,c=4,r=2", ""));
+        assert!(
+            server
+                .replay_missing(&HashSet::from([1]), &mut state)
+                .is_empty(),
+            "raw placement updates must not retransmit pixels"
+        );
+    }
+
+    #[test]
+    fn stream_replay_seeds_images_already_in_compatibility_prefix() {
+        let mut server = KittyGraphicsScanner::new();
+        cache_test_image(&mut server, 1, b"one");
+        cache_test_image(&mut server, 2, b"two");
+        server.observe(&kitty_seq("a=p,U=1,i=1,c=3,r=2", ""));
+        let mut client = KittyGraphicsScanner::new();
+        client.observe(&server.replay_prefix());
+        let mut state = server.replay_state(true);
+        assert_eq!(state.sent.len(), 2);
+        assert_eq!(state.sent.get(&1).unwrap().1, Some((3, 2)));
+        assert!(state.initial.as_ref().unwrap().is_empty());
+        assert!(server
+            .replay_missing(&HashSet::from([1, 2]), &mut state)
+            .is_empty());
+        assert_eq!(client.image(1), server.image(1));
+        assert_eq!(client.image(2), server.image(2));
+    }
+
+    #[test]
+    fn stream_replay_releases_replaced_deleted_and_evicted_initial_arcs() {
+        for included in [false, true] {
+            for removal in ["replace", "delete", "evict"] {
+                let mut server = KittyGraphicsScanner::new();
+                cache_test_image(&mut server, 1, b"old");
+                let old_image = Arc::downgrade(&server.image(1).unwrap());
+                let mut state = server.replay_state(included);
+                match removal {
+                    "replace" => cache_test_image(&mut server, 1, b"new"),
+                    "delete" => server.observe(&kitty_seq("a=d,d=I,i=1", "")),
+                    _ => {
+                        for id in 2..=MAX_CACHED_IMAGES as u32 + 1 {
+                            cache_test_image(&mut server, id, b"new");
+                        }
+                    }
+                }
+                assert!(server
+                    .replay_missing(&HashSet::new(), &mut state)
+                    .is_empty());
+                assert!(old_image.upgrade().is_none(), "{included}: {removal}");
+                assert!(!state.initial.as_ref().unwrap().contains_key(&1));
+            }
+        }
+    }
+
+    #[test]
+    fn pending_transfer_covers_split_apc_and_multipart_boundaries() {
+        let multipart = [
+            kitty_seq("a=t,f=100,i=1,m=1", "aGU="),
+            kitty_seq("m=0", "bGxv"),
+        ]
+        .concat();
+        for stream in [
+            kitty_seq("a=t,f=100,i=1", "aGVsbG8="),
+            kitty_seq("a=t,f=100,i=1", "aG\x1b[2;3HVsbG8="),
+            multipart,
+        ] {
+            let mut server = KittyGraphicsScanner::new();
+            assert!(!server.has_pending_transfer());
+            for (offset, byte) in stream.iter().enumerate() {
+                server.observe(std::slice::from_ref(byte));
+                assert_eq!(
+                    server.has_pending_transfer(),
+                    offset + 1 < stream.len(),
+                    "offset {offset}"
+                );
+            }
+            assert_eq!(server.image(1).unwrap().bytes, b"hello");
+            server.observe(b"text\x1b[2;3H");
+            assert!(!server.has_pending_transfer());
+        }
+    }
+
+    #[test]
+    fn tracker_keeps_idless_continuations_pending_until_final_chunk() {
+        let mut tracker = KittyGraphicsScanner::new_tracker();
+        let mut client = KittyGraphicsScanner::new();
+        for seq in [
+            kitty_seq("a=t,f=100,i=7,m=1", "aGVs"),
+            kitty_seq("m=1", "bG8g"),
+        ] {
+            tracker.observe(&seq);
+            client.observe(&seq);
+            assert!(tracker.has_pending_transfer());
+            assert_eq!(tracker.current_id, Some(7));
+            assert!(tracker.pending.get(&7).unwrap().b64.is_empty());
+        }
+        let final_chunk = kitty_seq("m=0", "a2l0dHk=");
+        tracker.observe(&final_chunk);
+        client.observe(&final_chunk);
+        assert!(!tracker.has_pending_transfer());
+        assert!(tracker.pending.is_empty());
+        assert_eq!(client.image(7).unwrap().bytes, b"hello kitty");
+        assert_eq!(tracker.image_count(), 0);
+    }
+
+    #[test]
+    fn tracker_handles_split_apc_and_interleaved_csi_before_safe_replay() {
+        let mut tracker = KittyGraphicsScanner::new_tracker();
+        let mut client = KittyGraphicsScanner::new();
+        let stream = [
+            kitty_seq("a=t,f=100,i=7,m=1", "aG\x1b[2;3HVs"),
+            kitty_seq("m=0", "bG8="),
+        ]
+        .concat();
+        assert!(!tracker.has_pending_transfer());
+        for (offset, byte) in stream.iter().enumerate() {
+            tracker.observe(std::slice::from_ref(byte));
+            client.observe(std::slice::from_ref(byte));
+            assert_eq!(tracker.has_pending_transfer(), offset + 1 < stream.len());
+        }
+        assert_eq!(client.image(7).unwrap().bytes, b"hello");
+        assert_eq!(tracker.image_count(), 0);
+        let replay = kitty_seq("a=t,f=100,i=99,m=0", "eA==");
+        assert!(!tracker.has_pending_transfer());
+        tracker.observe(&replay);
+        client.observe(&replay);
+        assert_eq!(client.image(7).unwrap().bytes, b"hello");
+        assert_eq!(client.image(99).unwrap().bytes, b"x");
+        assert!(!tracker.has_pending_transfer());
+    }
+
+    #[test]
+    fn tracker_discards_payload_and_never_populates_image_cache() {
+        let mut tracker = KittyGraphicsScanner::new_tracker();
+        let header = b"\x1b_Ga=T,f=100,o=z,U=1,c=2,r=1,i=7,m=1;";
+        tracker.observe(header);
+        let header_len = tracker.apc_buf.len();
+        tracker.observe(&vec![b'A'; 256 * 1024]);
+        assert_eq!(tracker.apc_buf.len(), header_len);
+        tracker.observe(b"\x1b[");
+        tracker.observe(&vec![b'1'; 16 * 1024]);
+        assert!(tracker.interleave_buf.len() <= 2);
+        assert!(tracker.has_pending_transfer());
+        tracker.observe(b"H\x1b\\");
+        assert!(tracker.has_pending_transfer());
+        assert!(tracker.pending.get(&7).unwrap().b64.is_empty());
+        tracker.observe(&kitty_seq("m=0", "invalid-base64!"));
+        assert!(!tracker.has_pending_transfer());
+        assert!(tracker.images.is_empty());
+        assert!(tracker.image_order.is_empty());
+        assert_eq!(tracker.total_image_bytes, 0);
+        assert!(tracker.placements.is_empty());
+        assert!(tracker.direct_placements.is_empty());
+        assert!(tracker.replay_prefix().is_empty());
+    }
+
+    #[test]
+    fn tracker_bounds_headers_without_limiting_normal_scanner() {
+        let mut tracker = KittyGraphicsScanner::new_tracker();
+        let mut scanner = KittyGraphicsScanner::new();
+        let header = format!(
+            "\x1b_Ga=t,f=100,i=7,q={},m=1;",
+            "0".repeat(MAX_TRACKER_HEADER_BYTES)
+        );
+        tracker.observe(header.as_bytes());
+        scanner.observe(header.as_bytes());
+        assert_eq!(tracker.apc_buf.len(), MAX_TRACKER_HEADER_BYTES);
+        assert!(scanner.apc_buf.len() > MAX_TRACKER_HEADER_BYTES);
+        for seq in [b"aGVs\x1b\\".to_vec(), kitty_seq("m=0", "bG8=")] {
+            tracker.observe(&seq);
+            scanner.observe(&seq);
+        }
+        assert_eq!(scanner.image(7).unwrap().bytes, b"hello");
+        assert!(!scanner.has_pending_transfer());
+        assert!(
+            tracker.has_pending_transfer(),
+            "overflow must stay conservative"
+        );
+        tracker = KittyGraphicsScanner::new_tracker();
+        assert!(!tracker.has_pending_transfer());
+    }
+
+    #[test]
+    fn direct_placement_detection_distinguishes_actions_and_unicode_placements() {
+        for (control, expected) in [
+            ("a=t,f=100,i=1", false),
+            ("a=t,U=1,f=100,i=1,c=2,r=1", false),
+            ("a=T,U=1,f=100,i=1,c=2,r=1", false),
+            ("a=T,f=100,i=1", true),
+            ("a=T,U=0,f=100,i=1", true),
+            ("a=p,U=1,i=1,c=2,r=1", false),
+            ("a=p,i=1", true),
+            ("a=p,U=0,i=1", true),
+            ("a=p,i=999", false),
+            ("a=q,i=1", false),
+        ] {
+            let mut server = KittyGraphicsScanner::new();
+            cache_test_image(&mut server, 1, b"x");
+            server.observe(&kitty_seq(control, "eA=="));
+            assert_eq!(server.has_direct_placements(), expected, "{control}");
+        }
+    }
+
+    #[test]
+    fn direct_placement_detection_survives_chunked_transmission() {
+        for (control, expected) in [
+            ("a=T,f=100,i=7,m=1", true),
+            ("a=T,U=1,f=100,i=7,c=2,r=1,m=1", false),
+        ] {
+            let mut server = KittyGraphicsScanner::new();
+            server.observe(&kitty_seq(control, "aGU="));
+            assert!(!server.has_direct_placements());
+            server.observe(&kitty_seq("m=0", "bGxv"));
+            assert_eq!(server.image(7).unwrap().bytes, b"hello");
+            assert_eq!(server.has_direct_placements(), expected, "{control}");
+        }
+    }
+
+    #[test]
+    fn direct_placement_tracking_clears_on_delete_and_count_eviction() {
+        for removal in ["i", "I", "a", "A", "evict"] {
+            let mut server = KittyGraphicsScanner::new();
+            cache_test_image(&mut server, 1, b"pixels");
+            server.observe(&kitty_seq("a=p,i=1", ""));
+            assert!(server.has_direct_placements());
+            server.observe(&kitty_seq("a=p,U=1,i=1,c=2,r=1", ""));
+            cache_test_image(&mut server, 1, b"updated");
+            assert!(server.has_direct_placements());
+            if removal == "evict" {
+                for id in 2..=MAX_CACHED_IMAGES as u32 + 1 {
+                    cache_test_image(&mut server, id, b"new");
+                }
+            } else {
+                server.observe(&kitty_seq(&format!("a=d,d={removal},i=1"), ""));
+            }
+            assert!(!server.has_direct_placements(), "{removal}");
+            assert!(!server.direct_placements.contains(&1), "{removal}");
+            cache_test_image(&mut server, 1, b"reused");
+            assert!(!server.has_direct_placements(), "{removal}");
+        }
     }
 
     #[test]

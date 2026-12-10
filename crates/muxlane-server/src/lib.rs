@@ -450,12 +450,17 @@ impl MuxlaneServer {
         let prepared = {
             let session = self.sessions.lock().await.get(&params.agent).cloned();
             session.map(|session| {
-                let (_snapshot, rx) = session.subscribe();
-                let snapshot = session.resync_snapshot();
-                (muxlane_core::model::new_id("sub"), snapshot, rx, session)
+                let (snapshot, rx, images) = session.subscribe_screen(params.accept_replay_chunks);
+                (
+                    muxlane_core::model::new_id("sub"),
+                    snapshot,
+                    rx,
+                    images,
+                    session,
+                )
             })
         };
-        let Some((sub_id, snapshot, rx, session)) = prepared else {
+        let Some((sub_id, snapshot, rx, images, session)) = prepared else {
             return Ok(Response::err(
                 req.id,
                 "no_such_agent",
@@ -474,13 +479,9 @@ impl MuxlaneServer {
             params.accept_data_gzip,
             params.accept_data_stream,
             params.accept_term_diff,
+            images,
         );
         connection_subs.push(sub_id.clone());
-        let replay_payload = if params.accept_replay_gzip {
-            muxlane_core::protocol::gzip_encode(&snapshot)
-        } else {
-            snapshot.to_vec()
-        };
         Ok(Response::ok(
             req.id,
             serde_json::to_value(TermSubscribeResult {
@@ -488,6 +489,11 @@ impl MuxlaneServer {
                 replay_b64: if params.accept_replay_chunks {
                     String::new()
                 } else {
+                    let replay_payload = if params.accept_replay_gzip {
+                        muxlane_core::protocol::gzip_encode(&snapshot)
+                    } else {
+                        snapshot.to_vec()
+                    };
                     muxlane_core::protocol::b64_encode(&replay_payload)
                 },
             })?,
