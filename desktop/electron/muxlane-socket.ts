@@ -140,6 +140,7 @@ export class MuxlaneSocketClient {
       return Promise.reject(new Error("未连接到 muxlane-server 守护进程"));
     }
     const id = this.nextId++;
+    if (process.env.MUXLANE_RPC_LOG) console.error(`[rpc ${Date.now()}] ${method}`);
     const line = JSON.stringify({ id, method, params }) + "\n";
     return new Promise<T>((resolve, reject) => {
       const timer = setTimeout(() => {
@@ -282,6 +283,7 @@ export class MuxlaneSocketClient {
     }
 
     if (typeof parsed.event === "string") {
+      if (process.env.MUXLANE_RPC_LOG) console.error(`[ev ${Date.now()}] ${parsed.event} ${JSON.stringify(parsed.params ?? {}).length}`);
       this.onEvent({
         event: parsed.event,
         params: parsed.params,

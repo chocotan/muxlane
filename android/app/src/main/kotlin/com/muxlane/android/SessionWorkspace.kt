@@ -76,6 +76,7 @@ import androidx.compose.ui.unit.sp
 import muxlane.chat.BackgroundJob
 import muxlane.chat.SessionSubagent
 import muxlane.protocol.AgentPreset
+import muxlane.protocol.AgentStatus
 import kotlin.math.roundToInt
 
 @Composable
@@ -618,7 +619,13 @@ private fun OpenTabsSheet(
                             verticalAlignment = Alignment.CenterVertically,
                             horizontalArrangement = Arrangement.spacedBy(8.dp),
                         ) {
-                            Box(Modifier.size(8.dp).background(statusColor(tab.status), Square))
+                            if (tab.status == AgentStatus.WORKING) {
+                                WorkingDotSpinner(color = MuxCobalt)
+                            } else {
+                                Box(Modifier.size(14.dp), contentAlignment = Alignment.Center) {
+                                    Box(Modifier.size(8.dp).background(statusColor(tab.status), Square))
+                                }
+                            }
                             Column(Modifier.weight(1f)) {
                                 Text(tab.title, style = MaterialTheme.typography.titleMedium, maxLines = 1, overflow = TextOverflow.Ellipsis)
                                 Text(
@@ -907,7 +914,11 @@ private fun SessionActivitySheet(
                             verticalAlignment = Alignment.Top,
                             horizontalArrangement = Arrangement.spacedBy(8.dp),
                         ) {
-                            Box(Modifier.padding(top = 6.dp).size(7.dp).background(dotColor, Square))
+                            if (isRunning) {
+                                WorkingDotSpinner(color = MuxCobalt, modifier = Modifier.padding(top = 2.dp))
+                            } else {
+                                Box(Modifier.padding(top = 6.dp).size(7.dp).background(dotColor, Square))
+                            }
                             Column(Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(2.dp)) {
                                 Text(
                                     sub.description.ifBlank { sub.agent },
@@ -974,7 +985,11 @@ private fun SessionActivitySheet(
                             verticalAlignment = Alignment.Top,
                             horizontalArrangement = Arrangement.spacedBy(8.dp),
                         ) {
-                            Box(Modifier.padding(top = 6.dp).size(7.dp).background(dotColor, Square))
+                            if (isRunning) {
+                                WorkingDotSpinner(color = MuxCobalt, modifier = Modifier.padding(top = 2.dp))
+                            } else {
+                                Box(Modifier.padding(top = 6.dp).size(7.dp).background(dotColor, Square))
+                            }
                             Column(Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(2.dp)) {
                                 Text(
                                     job.description.ifBlank { job.command.orEmpty().ifBlank { job.name } },

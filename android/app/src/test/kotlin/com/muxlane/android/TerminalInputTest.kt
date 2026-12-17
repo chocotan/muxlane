@@ -7,16 +7,32 @@ import kotlin.test.assertNull
 
 class TerminalInputTest {
     @Test
-    fun convertsImeEditsToTerminalInput() {
-        assertEquals("hello", terminalInputDelta("", "hello"))
-        assertEquals("\u007f", terminalInputDelta("hello", "hell"))
-        assertEquals("\r", terminalInputDelta("hello", "hello\n"))
-        assertNull(terminalInputDelta("same", "same"))
+    fun forwardsCommittedTextWithoutMirroringTheRemoteCommandLine() {
+        assertEquals("hello", terminalCommittedText("hello"))
+        assertEquals("不对😀", terminalCommittedText("不对😀"))
+        assertEquals("one\rtwo\rthree", terminalCommittedText("one\r\ntwo\nthree"))
+        assertEquals("\u007f", terminalDeleteSequence(1, 0))
+        assertEquals("\u007f\u007f\u001b[3~", terminalDeleteSequence(2, 1))
+    }
+
+    @Test
+    fun forwardsTerminalKeysInsteadOfEditingALocalField() {
+        assertEquals("\r", terminalKeySequence(android.view.KeyEvent.KEYCODE_ENTER))
+        assertEquals("\r", terminalKeySequence(android.view.KeyEvent.KEYCODE_NUMPAD_ENTER))
+        assertEquals("\u007f", terminalKeySequence(android.view.KeyEvent.KEYCODE_DEL))
+        assertEquals("\u001b[3~", terminalKeySequence(android.view.KeyEvent.KEYCODE_FORWARD_DEL))
+        assertEquals("\u001b[D", terminalKeySequence(android.view.KeyEvent.KEYCODE_DPAD_LEFT))
+        assertEquals("\u001b[A", terminalKeySequence(android.view.KeyEvent.KEYCODE_DPAD_UP))
+        assertEquals("\u001b", terminalKeySequence(android.view.KeyEvent.KEYCODE_ESCAPE))
+        assertEquals("\t", terminalKeySequence(android.view.KeyEvent.KEYCODE_TAB))
+        assertNull(terminalKeySequence(android.view.KeyEvent.KEYCODE_A))
     }
 
     @Test
     fun appliesControlAndAltModifiers() {
         assertEquals("\u0003", applyTerminalModifiers("C", ctrl = true, alt = false))
+        assertEquals("\u0000", applyTerminalModifiers(" ", ctrl = true, alt = false))
+        assertEquals("\u007f", applyTerminalModifiers("?", ctrl = true, alt = false))
         assertEquals("\u001bx", applyTerminalModifiers("x", ctrl = false, alt = true))
     }
 

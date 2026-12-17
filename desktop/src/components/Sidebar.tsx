@@ -23,6 +23,7 @@ import { agentTypeLabel } from "../shared/timeline";
 import { applyOrder, type DropPosition } from "../state/useSidebarOrder";
 import { isWebSessionId, type WebSession } from "../state/webSessions";
 import { ProjectFolderIcon } from "./MuxlaneIcons";
+import { WorkingSpinner } from "./WorkingSpinner";
 
 interface SidebarProps {
   width: number;
@@ -144,6 +145,7 @@ export const Sidebar: React.FC<SidebarProps> = ({
   onDeleteWebSession,
 }) => {
   const [collapsed, setCollapsed] = useState<Record<string, boolean>>({});
+  const [emptyProjectsExpanded, setEmptyProjectsExpanded] = useState(false);
   const [filterQuery, setFilterQuery] = useState("");
   const [editingId, setEditingId] = useState<string | null>(null);
   const [editingTitle, setEditingTitle] = useState("");
@@ -360,6 +362,8 @@ export const Sidebar: React.FC<SidebarProps> = ({
                 <span className="inline-flex h-4 w-4 shrink-0 items-center justify-center">
                   {item.kind === "web" ? (
                     <Globe className="h-3 w-3 text-ink-muted" strokeWidth={1.85} />
+                  ) : item.agent.status === "working" || streaming ? (
+                    <WorkingSpinner />
                   ) : (
                     <span
                       className={`h-1.5 w-1.5 ${statusSquareClass(item.agent.status, streaming)}`}
@@ -560,8 +564,21 @@ export const Sidebar: React.FC<SidebarProps> = ({
             没有匹配「{filterQuery}」的会话
           </div>
         ) : (
-          <div className="space-y-2">
-            {filteredProjects.map(({ project, items }) => {
+          (() => {
+            const activeProjectGroups = normalizedQuery
+              ? filteredProjects
+              : filteredProjects.filter(({ items }) => items.length > 0);
+            const emptyProjectGroups = normalizedQuery
+              ? []
+              : filteredProjects.filter(({ items }) => items.length === 0);
+
+            const renderProjectGroup = ({
+              project,
+              items,
+            }: {
+              project: Project;
+              items: SidebarSessionItem[];
+            }) => {
               const defaultCollapsed = items.length === 0;
               const isCollapsed =
                 !normalizedQuery && (collapsed[project.id] ?? defaultCollapsed);
@@ -712,8 +729,46 @@ export const Sidebar: React.FC<SidebarProps> = ({
                   {!isCollapsed && items.length > 0 && renderSessionRows(project.id, items)}
                 </div>
               );
-            })}
-          </div>
+            };
+
+            return (
+              <div className="space-y-2">
+                {activeProjectGroups.map(renderProjectGroup)}
+                {emptyProjectGroups.length > 0 && (
+                  <div
+                    className={
+                      activeProjectGroups.length > 0
+                        ? "border-t border-line-subtle pt-1.5"
+                        : ""
+                    }
+                  >
+                    <div className="px-1.5">
+                      <button
+                        type="button"
+                        onClick={() => setEmptyProjectsExpanded((prev) => !prev)}
+                        className="flex h-7 w-full items-center gap-1.5 px-2 text-left text-[11.5px] text-ink-muted hover:bg-hover hover:text-ink transition-colors cursor-pointer"
+                      >
+                        {emptyProjectsExpanded ? (
+                          <ChevronDown className="h-3.5 w-3.5 shrink-0" strokeWidth={1.8} />
+                        ) : (
+                          <ChevronRight className="h-3.5 w-3.5 shrink-0" strokeWidth={1.8} />
+                        )}
+                        <span className="truncate font-medium">无会话项目</span>
+                        <span className="ml-auto font-mono text-[10px]">
+                          {emptyProjectGroups.length}
+                        </span>
+                      </button>
+                    </div>
+                    {emptyProjectsExpanded && (
+                      <div className="mt-1 space-y-1">
+                        {emptyProjectGroups.map(renderProjectGroup)}
+                      </div>
+                    )}
+                  </div>
+                )}
+              </div>
+            );
+          })()
         )}
       </div>
 

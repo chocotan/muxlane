@@ -774,3 +774,14 @@ body,
 .xterm-viewport {
   background-color: var(--surface-terminal) !important;
 }
+
+@keyframes mux-dot-spin {
+  0% {
+    opacity: 0.15;
+  }
+  12.5%,
+  100% {
+    opacity: 1;
+  }
+}
+

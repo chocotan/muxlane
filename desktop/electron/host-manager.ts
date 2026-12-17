@@ -508,6 +508,7 @@ export function execSshScript(
   destination: string,
   script: string,
   timeoutMs = 20_000,
+  input?: Buffer,
 ): Promise<{ stdout: string; stderr: string }> {
   return new Promise((resolve, reject) => {
     let settled = false;
@@ -519,8 +520,8 @@ export function execSshScript(
       const spawned = spawnSshProcess(
         host,
         password,
-        [...sharedMasterArgs(destination), destination, script],
-        ["ignore", "pipe", "pipe"],
+        [...sharedMasterArgs(destination), "-T", "--", destination, script],
+        [input ? "pipe" : "ignore", "pipe", "pipe"],
       );
       proc = spawned.proc;
       cleanup = spawned.cleanupSecret;
@@ -547,14 +548,17 @@ export function execSshScript(
     proc.stderr?.on("data", (chunk: Buffer) => {
       stderr += chunk.toString("utf8");
     });
-    proc.once("error", (err) => {
+    const fail = (err: Error) => {
       if (settled) return;
       settled = true;
       clearTimeout(timer);
       cleanup();
       reject(err);
-    });
-    proc.once("exit", (code) => {
+    };
+    proc.once("error", fail);
+    proc.stdin?.once("error", fail);
+    proc.stdin?.end(input);
+    proc.once("close", (code) => {
       if (settled) return;
       settled = true;
       clearTimeout(timer);

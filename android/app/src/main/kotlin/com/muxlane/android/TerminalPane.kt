@@ -10,7 +10,6 @@ import androidx.compose.foundation.Canvas
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
-import androidx.compose.foundation.focusable
 import androidx.compose.foundation.gestures.awaitEachGesture
 import androidx.compose.foundation.gestures.awaitFirstDown
 import androidx.compose.foundation.gestures.awaitVerticalTouchSlopOrCancellation
@@ -33,12 +32,9 @@ import androidx.compose.foundation.layout.ime
 import androidx.compose.foundation.layout.imePadding
 import androidx.compose.foundation.layout.navigationBarsPadding
 import androidx.compose.foundation.layout.padding
-import androidx.compose.foundation.layout.requiredHeight
 import androidx.compose.foundation.layout.size
+import androidx.compose.foundation.layout.wrapContentHeight
 import androidx.compose.foundation.rememberScrollState
-import androidx.compose.foundation.text.BasicTextField
-import androidx.compose.foundation.text.KeyboardActions
-import androidx.compose.foundation.text.KeyboardOptions
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.outlined.KeyboardArrowLeft
 import androidx.compose.material.icons.automirrored.outlined.KeyboardArrowRight
@@ -67,13 +63,9 @@ import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clipToBounds
-import androidx.compose.ui.focus.FocusRequester
-import androidx.compose.ui.focus.focusRequester
-import androidx.compose.ui.focus.onFocusChanged
 import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.geometry.Size
 import androidx.compose.ui.graphics.Color
-import androidx.compose.ui.graphics.SolidColor
 import androidx.compose.ui.graphics.drawscope.drawIntoCanvas
 import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.graphics.nativeCanvas
@@ -84,18 +76,14 @@ import androidx.compose.ui.input.pointer.positionChange
 import androidx.compose.ui.layout.onSizeChanged
 import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.platform.LocalHapticFeedback
-import androidx.compose.ui.platform.LocalSoftwareKeyboardController
 import androidx.compose.ui.platform.LocalView
 import androidx.compose.ui.res.stringResource
-import androidx.compose.ui.semantics.contentDescription
-import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.text.font.FontWeight
-import androidx.compose.ui.text.input.ImeAction
-import androidx.compose.ui.text.input.KeyboardType
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.em
 import androidx.compose.ui.unit.sp
+import androidx.compose.ui.viewinterop.AndroidView
 import muxlane.term.VirtualTerminal
 import kotlin.math.floor
 
@@ -107,10 +95,8 @@ internal fun TerminalPane(
     modifier: Modifier = Modifier,
 ) {
     val revision by model.terminalRevision.collectAsState()
-    val terminalFocusRequester = remember { FocusRequester() }
-    val liveInputFocusRequester = remember { FocusRequester() }
     val localView = LocalView.current
-    val softwareKeyboard = LocalSoftwareKeyboardController.current
+    var keyboardView by remember(agentId) { mutableStateOf<TerminalInputView?>(null) }
 
     DisposableEffect(localView) {
         val listener = android.view.ViewTreeObserver.OnWindowFocusChangeListener { focused ->
@@ -119,30 +105,25 @@ internal fun TerminalPane(
         localView.viewTreeObserver.addOnWindowFocusChangeListener(listener)
         onDispose { localView.viewTreeObserver.removeOnWindowFocusChangeListener(listener) }
     }
-    LaunchedEffect(agentId) {
-        terminalFocusRequester.requestFocus()
+    LaunchedEffect(agentId, keyboardView) {
+        keyboardView?.requestFocus()
         model.claimTerminalSize()
     }
 
     var ctrl by remember(agentId) { mutableStateOf(false) }
     var alt by remember(agentId) { mutableStateOf(false) }
     var showMoreKeys by remember(agentId) { mutableStateOf(false) }
-    var imeBuffer by remember(agentId) { mutableStateOf("") }
     var dockVisible by remember(agentId) { mutableStateOf(true) }
 
     fun focusSystemKeyboard() {
-        liveInputFocusRequester.requestFocus()
-        softwareKeyboard?.show()
+        keyboardView?.showKeyboard()
     }
 
-    Column(modifier.fillMaxSize().background(TerminalSurface)) {
+    Column(modifier.fillMaxSize().background(TerminalSurface).imePadding()) {
         Box(
             Modifier
                 .weight(1f)
                 .fillMaxWidth()
-                .focusRequester(terminalFocusRequester)
-                .focusable()
-                .onFocusChanged { if (it.isFocused) model.claimTerminalSize() }
                 .clickable(
                     indication = null,
                     interactionSource = remember { MutableInteractionSource() },
@@ -156,6 +137,32 @@ internal fun TerminalPane(
                 onPinchScale = { zoom -> model.setTerminalTextScale(state.terminalTextScale * zoom) },
                 modifier = Modifier.fillMaxSize(),
             )
+            // A focusable native keyboard endpoint, with no editable command-line mirror.
+            androidx.compose.runtime.key(agentId) {
+                AndroidView(
+                    factory = { context -> TerminalInputView(context).also { keyboardView = it } },
+                    update = { view ->
+                        if (view.isEnabled != state.connected) {
+                            view.isEnabled = state.connected
+                            view.resetInput()
+                        }
+                        view.onFocused = model::claimTerminalSize
+                        view.onText = { text ->
+                            model.sendInput(applyTerminalModifiers(text, ctrl, alt))
+                            ctrl = false
+                            alt = false
+                        }
+                        view.onKey = { sequence -> model.sendInput(sequence) }
+                    },
+                    onRelease = { view ->
+                        view.isEnabled = false
+                        view.resetInput()
+                        view.onText = {}
+                        view.onKey = {}
+                    },
+                    modifier = Modifier.size(1.dp),
+                )
+            }
             if (!state.connected) {
                 StatusNoticeBanner(
                     text = stringResource(R.string.terminal_disconnected),
@@ -173,26 +180,14 @@ internal fun TerminalPane(
                 ctrl = ctrl,
                 alt = alt,
                 showMoreKeys = showMoreKeys,
-                imeBuffer = imeBuffer,
-                focusRequester = liveInputFocusRequester,
                 onToggleCtrl = { ctrl = !ctrl },
                 onToggleAlt = { alt = !alt },
                 onToggleMoreKeys = { showMoreKeys = !showMoreKeys },
-                onSendRaw = { seq -> model.sendInput(seq) },
-                onImeBufferChange = { next ->
-                    terminalInputDelta(imeBuffer, next)?.let { delta ->
-                        model.sendInput(applyTerminalModifiers(delta, ctrl, alt))
-                        if (ctrl) ctrl = false
-                        if (alt) alt = false
-                    }
-                    imeBuffer = if (next.length > 256) next.takeLast(64) else next
-                },
-                onSubmitEnter = {
-                    model.sendInput("\r")
-                },
+                onSendRaw = { sequence -> keyboardView?.sendTerminalKey(sequence) },
+                onShowKeyboard = ::focusSystemKeyboard,
                 onHideDock = {
                     dockVisible = false
-                    softwareKeyboard?.hide()
+                    keyboardView?.hideKeyboard()
                 },
             )
         } else {
@@ -210,7 +205,7 @@ internal fun TerminalPane(
                     verticalAlignment = Alignment.CenterVertically,
                     horizontalArrangement = Arrangement.SpaceBetween,
                 ) {
-                    Text("终端输入已折叠 · 点击展开命令栏", style = MaterialTheme.typography.labelMedium, color = TerminalForeground)
+                    Text("点击终端直接输入 · 点击展开快捷键", style = MaterialTheme.typography.labelMedium, color = TerminalForeground)
                     Icon(Icons.Outlined.Keyboard, stringResource(R.string.terminal_show_keyboard), tint = TerminalAccent, modifier = Modifier.size(18.dp))
                 }
             }
@@ -237,8 +232,9 @@ private fun StableTerminalViewport(
     Box(
         modifier.clipToBounds().onSizeChanged { size ->
             visibleHeight = size.height
-            if (!imeVisible) normalHeight = size.height
+            if (!imeVisible && size.height > 0) normalHeight = size.height
         },
+        contentAlignment = Alignment.TopStart,
     ) {
         val visibleRows = floor(visibleHeight / cellHeight).toInt().coerceAtLeast(1)
         val terminalHeight = maxOf(visibleHeight, normalHeight)
@@ -246,6 +242,15 @@ private fun StableTerminalViewport(
             (model.terminal.cursor.row - visibleRows + 1).coerceAtLeast(0)
         } else {
             0
+        }
+        val canvasModifier = if (terminalHeight > 0) {
+            Modifier
+                .fillMaxWidth()
+                .wrapContentHeight(align = Alignment.Top, unbounded = true)
+                .height(with(density) { terminalHeight.toDp() })
+                .graphicsLayer { translationY = -offsetRows * cellHeight }
+        } else {
+            Modifier.fillMaxSize()
         }
         TerminalCanvas(
             terminal = model.terminal,
@@ -257,10 +262,7 @@ private fun StableTerminalViewport(
             onScroll = model::scrollTerminal,
             onPinchScale = onPinchScale,
             onResize = model::resize,
-            modifier = Modifier
-                .fillMaxWidth()
-                .requiredHeight(with(density) { terminalHeight.toDp() })
-                .graphicsLayer { translationY = -offsetRows * cellHeight },
+            modifier = canvasModifier,
         )
         if (scrollRows > 0) {
             TextButton(
@@ -292,22 +294,39 @@ private fun TerminalCanvas(
     modifier: Modifier,
 ) {
     val density = LocalDensity.current
-    val cellW = fontPx * 0.62f
-    val cellH = fontPx * 1.35f
-    val paint = remember(fontPx) {
+    val monoTypeface = remember { android.graphics.Typeface.create("monospace", android.graphics.Typeface.NORMAL) }
+    val symbolTypeface = remember { android.graphics.Typeface.create("sans-serif", android.graphics.Typeface.NORMAL) }
+    val paint = remember(fontPx, monoTypeface) {
         android.graphics.Paint().apply {
             textSize = fontPx
-            typeface = android.graphics.Typeface.MONOSPACE
+            typeface = monoTypeface
             isAntiAlias = true
             isSubpixelText = true
         }
     }
-    val monoTypeface = remember { android.graphics.Typeface.create("monospace", android.graphics.Typeface.NORMAL) }
-    val symbolTypeface = remember { android.graphics.Typeface.create("sans-serif", android.graphics.Typeface.NORMAL) }
+    val cellW = remember(paint, fontPx) {
+        paint.measureText("M").coerceAtLeast(fontPx * 0.55f)
+    }
+    val cellH = fontPx * 1.35f
+    val textBaseline = remember(paint, cellH) {
+        val fm = paint.fontMetrics
+        ((cellH - (fm.descent - fm.ascent)) / 2f - fm.ascent).coerceIn(cellH * 0.65f, cellH * 0.90f)
+    }
+    var canvasWidth by remember { mutableIntStateOf(0) }
+    var canvasHeight by remember { mutableIntStateOf(0) }
+    val currentOnResize by rememberUpdatedState(onResize)
+    LaunchedEffect(canvasWidth, canvasHeight, cellW, cellH, suppressResize) {
+        if (!suppressResize && canvasWidth > 0 && canvasHeight > 0) {
+            currentOnResize(
+                floor(canvasWidth / cellW).toInt().coerceIn(20, 200),
+                floor(canvasHeight / cellH).toInt().coerceIn(8, 120),
+            )
+        }
+    }
     val currentOnScroll by rememberUpdatedState(onScroll)
     val currentOnPinchScale by rememberUpdatedState(onPinchScale)
     val infiniteTransition = rememberInfiniteTransition(label = "cursor_blink")
-    val cursorVisible by infiniteTransition.animateFloat(
+    val cursorBlinkVisible by infiniteTransition.animateFloat(
         initialValue = 1f,
         targetValue = 0f,
         animationSpec = infiniteRepeatable(
@@ -359,12 +378,8 @@ private fun TerminalCanvas(
                 }
             }
             .onSizeChanged { size ->
-                if (!suppressResize) {
-                    onResize(
-                        floor(size.width / cellW).toInt().coerceIn(20, 200),
-                        floor(size.height / cellH).toInt().coerceIn(8, 120),
-                    )
-                }
+                canvasWidth = size.width
+                canvasHeight = size.height
             },
     ) {
         revision
@@ -377,7 +392,7 @@ private fun TerminalCanvas(
                 val fg = Color(if (cell.inverse) cell.bg else cell.fg)
                 val bg = Color(if (cell.inverse) cell.fg else cell.bg)
                 if (bg != TerminalSurface) drawRect(bg, Offset(column * cellW, drawRow * cellH), Size(cellW + 0.5f, cellH + 0.5f))
-                if (cell.ch != " ") drawIntoCanvas { canvas ->
+                if (!cell.isContinuation && cell.ch.isNotEmpty() && cell.ch != " ") drawIntoCanvas { canvas ->
                     paint.color = fg.toArgb()
                     val codePoint = cell.ch.codePointAt(0)
                     paint.typeface = if (codePoint in 0x2600..0x27BF || codePoint >= 0x1F000) {
@@ -387,16 +402,27 @@ private fun TerminalCanvas(
                     }
                     paint.isFakeBoldText = cell.bold
                     paint.isUnderlineText = cell.underline
-                    canvas.nativeCanvas.drawText(cell.ch, column * cellW, drawRow * cellH + cellH * 0.78f, paint)
+                    canvas.nativeCanvas.drawText(cell.ch, column * cellW, drawRow * cellH + textBaseline, paint)
                 }
             }
         }
-        if (scrollRows == 0 && cursorVisible > 0.5f) {
+        if (scrollRows == 0 && terminal.cursorVisible && cursorBlinkVisible > 0.5f) {
             val cursor = terminal.cursor
             val cursorRow = cursor.row - startRow
             if (cursorRow in 0 until drawnRows) {
-                drawRect(TerminalAccent.copy(alpha = 0.3f), Offset(cursor.col * cellW, cursorRow * cellH), Size(cellW, cellH))
-                drawRect(TerminalAccent, Offset(cursor.col * cellW, cursorRow * cellH), Size(2.5f * density.density, cellH))
+                val line = screen[cursorRow + startRow]
+                val cursorCol = cursor.col.coerceIn(0, (terminal.cols - 1).coerceAtLeast(0))
+                val cursorSpan = if (cursorCol + 1 < line.size && line[cursorCol + 1].isContinuation) 2 else 1
+                drawRect(
+                    TerminalAccent.copy(alpha = 0.28f),
+                    Offset(cursorCol * cellW, cursorRow * cellH),
+                    Size(cellW * cursorSpan, cellH),
+                )
+                drawRect(
+                    TerminalAccent,
+                    Offset(cursorCol * cellW, cursorRow * cellH),
+                    Size(2.5f * density.density, cellH),
+                )
             }
         }
     }
@@ -408,24 +434,19 @@ private fun TerminalCommandDock(
     ctrl: Boolean,
     alt: Boolean,
     showMoreKeys: Boolean,
-    imeBuffer: String,
-    focusRequester: FocusRequester,
     onToggleCtrl: () -> Unit,
     onToggleAlt: () -> Unit,
     onToggleMoreKeys: () -> Unit,
     onSendRaw: (String) -> Unit,
-    onImeBufferChange: (String) -> Unit,
-    onSubmitEnter: () -> Unit,
+    onShowKeyboard: () -> Unit,
     onHideDock: () -> Unit,
 ) {
     val haptic = LocalHapticFeedback.current
-    val softwareKeyboard = LocalSoftwareKeyboardController.current
 
     Surface(color = MuxBg2, contentColor = TerminalForeground) {
         Column(
             Modifier
                 .fillMaxWidth()
-                .imePadding()
                 .navigationBarsPadding(),
         ) {
             HorizontalDivider(color = TerminalDivider)
@@ -438,6 +459,7 @@ private fun TerminalCommandDock(
                     horizontalArrangement = Arrangement.spacedBy(4.dp),
                 ) {
                     val extras = listOf(
+                        "BS" to "\u007f",
                         "Home" to "\u001b[H",
                         "End" to "\u001b[F",
                         "PgUp" to "\u001b[5~",
@@ -518,65 +540,15 @@ private fun TerminalCommandDock(
                 verticalAlignment = Alignment.CenterVertically,
                 horizontalArrangement = Arrangement.spacedBy(5.dp),
             ) {
-                Row(
-                    Modifier
-                        .weight(1f)
-                        .height(38.dp)
-                        .background(MuxBg1, Square)
-                        .border(BorderStroke(1.dp, TerminalBorder), Square)
-                        .padding(horizontal = 8.dp),
-                    verticalAlignment = Alignment.CenterVertically,
-                    horizontalArrangement = Arrangement.spacedBy(6.dp),
-                ) {
-                    Icon(
-                        Icons.Outlined.Keyboard,
-                        null,
-                        tint = if (ctrl || alt) TerminalAccent else TerminalMuted,
-                        modifier = Modifier.size(16.dp),
-                    )
-                    if (ctrl || alt) {
-                        Box(Modifier.background(TerminalAccent, Square).padding(horizontal = 4.dp, vertical = 1.dp)) {
-                            Text(
-                                buildString {
-                                    if (ctrl) append("CTRL")
-                                    if (ctrl && alt) append("+")
-                                    if (alt) append("ALT")
-                                },
-                                color = MuxOnAccent,
-                                fontSize = 9.sp,
-                                fontFamily = MonoFamily,
-                            )
-                        }
-                    }
-                    Box(Modifier.weight(1f), contentAlignment = Alignment.CenterStart) {
-                        if (imeBuffer.isEmpty()) {
-                            Text(
-                                stringResource(R.string.terminal_live_input_hint),
-                                style = MaterialTheme.typography.labelMedium,
-                                color = TerminalMuted,
-                                maxLines = 1,
-                                overflow = TextOverflow.Ellipsis,
-                            )
-                        }
-                        BasicTextField(
-                            value = imeBuffer,
-                            onValueChange = onImeBufferChange,
-                            enabled = enabled,
-                            singleLine = true,
-                            textStyle = MaterialTheme.typography.bodySmall.copy(
-                                color = TerminalForeground,
-                                fontFamily = MonoFamily,
-                            ),
-                            cursorBrush = SolidColor(TerminalAccent),
-                            keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Text, imeAction = ImeAction.Send),
-                            keyboardActions = KeyboardActions(onSend = { onSubmitEnter() }),
-                            modifier = Modifier
-                                .fillMaxWidth()
-                                .focusRequester(focusRequester)
-                                .semantics { contentDescription = "终端输入" },
-                        )
-                    }
-                }
+                CompactKeycap("键盘", enabled, onShowKeyboard)
+                Text(
+                    stringResource(R.string.terminal_live_input_hint),
+                    modifier = Modifier.weight(1f),
+                    style = MaterialTheme.typography.labelMedium,
+                    color = TerminalMuted,
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis,
+                )
                 Box(
                     Modifier
                         .size(width = 44.dp, height = 38.dp)
@@ -584,7 +556,7 @@ private fun TerminalCommandDock(
                         .border(BorderStroke(1.dp, TerminalAccent), Square)
                         .clickable(enabled = enabled) {
                             haptic.performHapticFeedback(HapticFeedbackType.TextHandleMove)
-                            onSubmitEnter()
+                            onSendRaw("\r")
                         },
                     contentAlignment = Alignment.Center,
                 ) {
@@ -596,7 +568,6 @@ private fun TerminalCommandDock(
                         .background(TerminalKeycap, Square)
                         .border(BorderStroke(1.dp, TerminalBorder), Square)
                         .clickable {
-                            softwareKeyboard?.hide()
                             onHideDock()
                         },
                     contentAlignment = Alignment.Center,
@@ -713,19 +684,16 @@ internal fun terminalCellAt(position: Offset, cellWidth: Float, cellHeight: Floa
     floor(position.x / cellWidth).toInt().coerceIn(0, (cols - 1).coerceAtLeast(0)) to
         floor(position.y / cellHeight).toInt().coerceIn(0, (rows - 1).coerceAtLeast(0))
 
-internal fun terminalInputDelta(previous: String, next: String): String? {
-    if (previous == next) return null
-    val prefix = previous.zip(next).indexOfFirst { it.first != it.second }.let { if (it < 0) minOf(previous.length, next.length) else it }
-    return when {
-        next.length < previous.length && prefix == next.length -> "\u007f".repeat(previous.length - next.length)
-        next.length > prefix -> next.substring(prefix).replace("\n", "\r")
-        else -> null
-    }
-}
-
 internal fun applyTerminalModifiers(value: String, ctrl: Boolean, alt: Boolean): String {
     val controlled = if (!ctrl) value else buildString {
-        value.forEach { ch -> append(if (ch.code in 64..127) (ch.code and 31).toChar() else ch) }
+        value.forEach { ch ->
+            append(when {
+                ch == ' ' -> '\u0000'
+                ch == '?' -> '\u007f'
+                ch.code in 64..127 -> (ch.code and 31).toChar()
+                else -> ch
+            })
+        }
     }
     return if (alt && controlled.isNotEmpty()) "\u001b$controlled" else controlled
 }

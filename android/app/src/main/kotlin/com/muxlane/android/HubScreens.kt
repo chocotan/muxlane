@@ -565,7 +565,19 @@ internal fun WorkspacesPane(
                             }
                         }
 
-                        orderedProjects.forEach { project ->
+                        val searching = state.workspaceQuery.isNotBlank()
+                        val activeProjects = if (searching) {
+                            orderedProjects
+                        } else {
+                            orderedProjects.filter { agentsByProject[it.id].orEmpty().isNotEmpty() }
+                        }
+                        val emptyProjects = if (searching) {
+                            emptyList()
+                        } else {
+                            orderedProjects.filter { agentsByProject[it.id].orEmpty().isEmpty() }
+                        }
+
+                        fun androidx.compose.foundation.lazy.LazyListScope.emitProjectBlock(project: Project) {
                             val projectAgents = agentsByProject[project.id].orEmpty().sortedWith(
                                 compareByDescending<AgentInstance> { ag ->
                                     ag.status == AgentStatus.BLOCKED || state.globalApprovals.any { it.agent == ag.id }
@@ -579,22 +591,26 @@ internal fun WorkspacesPane(
                             val hasWorking = projectAgents.any { ag ->
                                 ag.status == AgentStatus.WORKING || state.chatSessions[ag.id]?.meta?.isStreaming == true
                             }
-                            val isCollapsed = project.id in state.collapsedProjects
-                            val showAll = expandedWatermarks[project.id] == true || state.workspaceQuery.isNotBlank()
+                            val isCollapsed = isProjectCollapsedByDefault(
+                                projectId = project.id,
+                                sessionCount = projectAgents.size,
+                                overrides = state.projectCollapsedOverrides,
+                                searching = searching,
+                            )
+                            val showAll = expandedWatermarks[project.id] == true || searching
                             val visibleAgents = if (isCollapsed) {
                                 emptyList()
                             } else if (showAll || projectAgents.size <= WORKSPACE_SESSION_WATERMARK) {
                                 projectAgents
                             } else {
                                 // Keep attention/working/selected sessions always visible, plus up to watermark
-                                val required = projectAgents.filterIndexed { index, ag ->
+                                projectAgents.filterIndexed { index, ag ->
                                     index < WORKSPACE_SESSION_WATERMARK ||
                                         ag.id == state.selectedAgent ||
                                         ag.status == AgentStatus.WORKING ||
                                         ag.status == AgentStatus.BLOCKED ||
                                         state.globalApprovals.any { it.agent == ag.id }
                                 }
-                                required
                             }
                             val hiddenCount = if (isCollapsed) 0 else (projectAgents.size - visibleAgents.size).coerceAtLeast(0)
 
@@ -606,7 +622,7 @@ internal fun WorkspacesPane(
                                     active = hasWorking || hasAttention,
                                     hasAttention = hasAttention,
                                     canCreate = state.connected,
-                                    onToggle = { model.toggleProjectCollapsed(project.id) },
+                                    onToggle = { model.toggleProjectCollapsed(project.id, isCollapsed) },
                                     onNewSession = {
                                         onAfterSelectAgent?.invoke()
                                         onOpenNewTab(project.id)
@@ -680,6 +696,59 @@ internal fun WorkspacesPane(
                                 }
                             }
                         }
+
+                        activeProjects.forEach { project ->
+                            emitProjectBlock(project)
+                        }
+
+                        if (emptyProjects.isNotEmpty()) {
+                            item(key = "ws_empty_projects_toggle") {
+                                Column(Modifier.fillMaxWidth()) {
+                                    if (activeProjects.isNotEmpty()) {
+                                        HorizontalDivider(
+                                            color = MuxLine,
+                                            modifier = Modifier.padding(top = 6.dp),
+                                        )
+                                    }
+                                    Row(
+                                        Modifier
+                                            .fillMaxWidth()
+                                            .clickable { model.toggleEmptyProjectsExpanded() }
+                                            .padding(horizontal = 12.dp, vertical = 10.dp),
+                                        verticalAlignment = Alignment.CenterVertically,
+                                        horizontalArrangement = Arrangement.spacedBy(6.dp),
+                                    ) {
+                                        Icon(
+                                            if (state.emptyProjectsExpanded) {
+                                                Icons.Outlined.KeyboardArrowDown
+                                            } else {
+                                                Icons.AutoMirrored.Outlined.KeyboardArrowRight
+                                            },
+                                            contentDescription = null,
+                                            tint = MuxFg2,
+                                            modifier = Modifier.size(16.dp),
+                                        )
+                                        Text(
+                                            "无会话项目",
+                                            style = MaterialTheme.typography.labelMedium,
+                                            color = MuxFg2,
+                                            modifier = Modifier.weight(1f),
+                                        )
+                                        Text(
+                                            "${emptyProjects.size}",
+                                            style = MaterialTheme.typography.labelSmall,
+                                            fontFamily = MonoFamily,
+                                            color = MuxFg2,
+                                        )
+                                    }
+                                }
+                            }
+                            if (state.emptyProjectsExpanded) {
+                                emptyProjects.forEach { project ->
+                                    emitProjectBlock(project)
+                                }
+                            }
+                        }
                     }
                 }
                 else -> {
@@ -738,14 +807,15 @@ internal fun WorkspacesPane(
                         verticalAlignment = Alignment.CenterVertically,
                         horizontalArrangement = Arrangement.spacedBy(10.dp),
                     ) {
-                        Box(
-                            Modifier
-                                .size(7.dp)
-                                .background(
-                                    if (resumeAgent.status == AgentStatus.WORKING) MuxCobalt else MuxGreen,
-                                    Square,
-                                ),
-                        )
+                        if (resumeAgent.status == AgentStatus.WORKING) {
+                            WorkingDotSpinner(color = MuxCobalt)
+                        } else {
+                            Box(
+                                Modifier
+                                    .size(7.dp)
+                                    .background(MuxGreen, Square),
+                            )
+                        }
                         Column(Modifier.weight(1f)) {
                             Text(
                                 "返回会话 · ${resumeAgent.title}",
@@ -1081,7 +1151,13 @@ private fun DshSessionRow(
                     .background(if (selected) MuxCobalt else MuxLine),
             )
         }
-        Box(Modifier.size(7.dp).background(dotColor, Square))
+        if (isWorking && !isWaiting) {
+            WorkingDotSpinner(color = MuxCobalt)
+        } else {
+            Box(Modifier.size(14.dp), contentAlignment = Alignment.Center) {
+                Box(Modifier.size(7.dp).background(dotColor, Square))
+            }
+        }
         Column(Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(1.dp)) {
             Text(
                 agent.title.ifBlank { agent.id },
@@ -1447,6 +1523,16 @@ private fun botRunStatusColor(status: BotRunStatus): Color = when (status) {
     BotRunStatus.SUCCEEDED -> MuxGreen
     BotRunStatus.FAILED, BotRunStatus.TIMED_OUT -> MuxRed
     else -> MuxFg2
+}
+
+internal fun isProjectCollapsedByDefault(
+    projectId: String,
+    sessionCount: Int,
+    overrides: Map<String, Boolean>,
+    searching: Boolean,
+): Boolean {
+    if (searching) return false
+    return overrides[projectId] ?: (sessionCount == 0)
 }
 
 internal fun applyPairText(model: MuxlaneViewModel, text: String) {

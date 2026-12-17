@@ -503,6 +503,8 @@ export const App: React.FC = () => {
                     <TerminalPane
                       key={activeAgent.id}
                       agentId={activeAgent.id}
+                      hostId={store.hostsState.activeHostId}
+                      pushToast={store.pushToast}
                       connected={store.status.connected}
                       theme={settings.theme}
                       fontSize={settings.terminalFontSize}

@@ -615,7 +615,7 @@ export interface MuxlaneDesktopBridge {
   pickFile(title?: string): Promise<string | null>;
   openExternal(url: string): Promise<void>;
   writeClipboardText(text: string, opts?: { alsoSelection?: boolean }): Promise<void>;
-  readClipboardText(): Promise<string>;
+  readTerminalClipboard(hostId: string, imageOnly: boolean): Promise<string>;
   setZoomFactor(factor: number): void;
   listHosts(): Promise<HostsState>;
   addHost(input: AddHostInput): Promise<HostsState>;

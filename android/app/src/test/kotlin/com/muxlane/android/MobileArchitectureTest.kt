@@ -144,4 +144,14 @@ class MobileArchitectureTest {
         assertEquals("shell", shell?.id)
         assertEquals(listOf("pi", "opencode", "claude"), agents.map { it.id })
     }
+
+    @Test
+    fun emptyProjectsDefaultToCollapsedUnlessOverriddenOrSearching() {
+        assertTrue(isProjectCollapsedByDefault("p_empty", 0, emptyMap(), searching = false))
+        assertTrue(!isProjectCollapsedByDefault("p_active", 2, emptyMap(), searching = false))
+        assertTrue(!isProjectCollapsedByDefault("p_empty", 0, mapOf("p_empty" to false), searching = false))
+        assertTrue(isProjectCollapsedByDefault("p_active", 2, mapOf("p_active" to true), searching = false))
+        assertTrue(!isProjectCollapsedByDefault("p_empty", 0, mapOf("p_empty" to true), searching = true))
+        assertTrue(!UiState().emptyProjectsExpanded)
+    }
 }

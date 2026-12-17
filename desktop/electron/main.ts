@@ -22,6 +22,7 @@ import { PageSubscriptions } from "../src/shared/pageSubscriptions";
 import { DshWebManager } from "./dsh-manager";
 import { HostManager, readRelayConfig, writeRelayConfig } from "./host-manager";
 import { MuxlaneSocketClient, resolveMuxlaneSocketPath } from "./muxlane-socket";
+import { readTerminalClipboard } from "./terminal-clipboard";
 
 let mainWindow: BrowserWindow | null = null;
 let rpcClient: MuxlaneSocketClient | null = null;
@@ -263,8 +264,15 @@ function setupIpc(): void {
     }
   });
 
-  ipcMain.handle("muxlane:clipboard-read", () => {
-    return clipboard.readText();
+  ipcMain.handle("muxlane:terminal-clipboard", async (ev, hostId: string, imageOnly: boolean) => {
+    if (ev.senderFrame !== mainWindow?.webContents.mainFrame || !hostManager) {
+      throw new Error("无法访问剪贴板");
+    }
+    const ctx = hostManager.getHostContext();
+    if (ctx.host.id !== hostId) throw new Error("当前主机已切换");
+    const text = await readTerminalClipboard(clipboard, ctx, imageOnly);
+    if (hostManager.getHostContext().host.id !== hostId) throw new Error("当前主机已切换");
+    return text;
   });
 
   ipcMain.handle("muxlane:hosts-list", () => {
@@ -509,4 +517,3 @@ async function readWorkspaceGitFileDiff(
     return "";
   }
 }
-

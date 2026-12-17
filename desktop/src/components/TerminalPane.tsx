@@ -2,7 +2,6 @@ import React, { useEffect, useRef, useState } from "react";
 import { Terminal, type IMarker, type ITheme } from "@xterm/xterm";
 import { FitAddon } from "@xterm/addon-fit";
 import { WebLinksAddon } from "@xterm/addon-web-links";
-import { WebglAddon } from "@xterm/addon-webgl";
 import { Methods, type TermSubscribeResult } from "../shared/protocol";
 import {
   decodeKittyImageBitmap,
@@ -50,19 +49,10 @@ async function writeSystemClipboard(text: string, alsoSelection = true): Promise
   await navigator.clipboard?.writeText(text).catch(() => {});
 }
 
-async function readSystemClipboard(): Promise<string> {
-  try {
-    if (window.muxlane?.readClipboardText) {
-      return await window.muxlane.readClipboardText();
-    }
-  } catch {
-    // fall through to browser clipboard API
-  }
-  return (await navigator.clipboard?.readText().catch(() => "")) ?? "";
-}
-
 interface TerminalPaneProps {
   agentId: string;
+  hostId: string;
+  pushToast: (message: string, level: "error") => void;
   connected: boolean;
   theme: AppTheme;
   fontSize?: number;
@@ -139,6 +129,8 @@ const DEFAULT_FONT_FAMILY =
 
 export const TerminalPane: React.FC<TerminalPaneProps> = ({
   agentId,
+  hostId,
+  pushToast,
   connected,
   theme,
   fontSize = 13,
@@ -232,19 +224,10 @@ export const TerminalPane: React.FC<TerminalPaneProps> = ({
     });
     term.loadAddon(fit);
     term.loadAddon(links);
+    // Keep xterm's DOM renderer: the WebGL glyph atlas can mix CJK glyph fragments.
     term.open(container);
     if (visible) {
       requestAnimationFrame(() => term.focus());
-    }
-
-    try {
-      const webgl = new WebglAddon();
-      webgl.onContextLoss(() => {
-        webgl.dispose();
-      });
-      term.loadAddon(webgl);
-    } catch {
-      // Canvas/DOM renderer remains active
     }
 
     termRef.current = term;
@@ -581,6 +564,32 @@ export const TerminalPane: React.FC<TerminalPaneProps> = ({
       return true;
     });
 
+    const pasteClipboard = async (source: "paste" | "ctrl-v" | "image") => {
+      try {
+        let text = "";
+        if (window.muxlane?.readTerminalClipboard) {
+          text = await window.muxlane.readTerminalClipboard(hostId, source !== "paste");
+        } else if (source === "paste") {
+          text = (await navigator.clipboard?.readText()) ?? "";
+        }
+        if (disposed) return;
+        if (text) term.paste(text);
+        else if (source === "ctrl-v") sendInput("\x16"); // Preserve Ctrl+V for the CLI without an image.
+      } catch (err) {
+        if (!disposed) pushToast(`粘贴失败: ${(err as Error).message}`, "error");
+      }
+    };
+
+    // Native Edit > Paste can bypass the key handler. xterm only reads text.
+    const onPaste = (event: ClipboardEvent) => {
+      if (!event.isTrusted || !event.clipboardData) return;
+      if (!Array.from(event.clipboardData.files).some((file) => file.type.startsWith("image/"))) return;
+      event.preventDefault();
+      event.stopPropagation();
+      void pasteClipboard("image");
+    };
+    container.addEventListener("paste", onPaste, true);
+
     // Fix @xterm/xterm Linux key encoding bugs (Alt+Arrow rewritten to Ctrl+Arrow, Shift+Enter -> \r, etc.)
     term.attachCustomKeyEventHandler((e) => {
       if (e.isComposing || e.keyCode === 229) return true;
@@ -605,14 +614,11 @@ export const TerminalPane: React.FC<TerminalPaneProps> = ({
         return false;
       }
 
-      // Paste: Ctrl+Shift+V or Cmd+V
-      if (lower === "v" && (isCtrlShift || isMetaOnly)) {
+      if (lower === "v" && (isCtrlShift || isMetaOnly || isCtrlOnly)) {
         if (e.type === "keydown") {
           e.preventDefault();
           e.stopPropagation();
-          void readSystemClipboard().then((text) => {
-            if (text) term.paste(text);
-          });
+          void pasteClipboard(isCtrlOnly ? "ctrl-v" : "paste");
         }
         return false;
       }
@@ -713,6 +719,7 @@ export const TerminalPane: React.FC<TerminalPaneProps> = ({
         saveAgentKittyCache(agentId, kittyScanner.exportCache());
       }
       unregister();
+      container.removeEventListener("paste", onPaste, true);
       resizeObserver.disconnect();
       osc52Disposable.dispose();
       renderDisposable.dispose();
@@ -726,7 +733,7 @@ export const TerminalPane: React.FC<TerminalPaneProps> = ({
       termRef.current = null;
       fitRef.current = null;
     };
-  }, [agentId, connected, registerTermListener]);
+  }, [agentId, connected, hostId, pushToast, registerTermListener]);
 
   return (
     <div

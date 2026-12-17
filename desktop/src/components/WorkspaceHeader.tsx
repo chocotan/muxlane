@@ -2,6 +2,7 @@ import React from "react";
 import { Globe, PanelRight, PanelRightClose, Plus, X } from "lucide-react";
 import type { AgentInstance } from "../shared/protocol";
 import type { WebSession } from "../state/webSessions";
+import { WorkingSpinner } from "./WorkingSpinner";
 
 interface WorkspaceHeaderProps {
   rightSidebarOpen: boolean;
@@ -86,19 +87,21 @@ export const WorkspaceHeader: React.FC<WorkspaceHeaderProps> = ({
                 <span className="pointer-events-none absolute inset-x-0 -bottom-[1px] h-[1px] bg-tab-active" />
               )}
               <div className="flex min-w-0 items-center gap-2">
-                <span
-                  className={`h-1.5 w-1.5 shrink-0 ${
-                    agent.status === "blocked"
-                      ? "bg-question"
-                      : agent.status === "working"
-                        ? "bg-working animate-pulse"
+                {agent.status === "working" ? (
+                  <WorkingSpinner />
+                ) : (
+                  <span
+                    className={`h-1.5 w-1.5 shrink-0 ${
+                      agent.status === "blocked"
+                        ? "bg-question"
                         : agent.status === "failed"
                           ? "bg-danger"
                           : agent.status === "done"
                             ? "bg-success"
                             : "bg-ink-faint"
-                  }`}
-                />
+                    }`}
+                  />
+                )}
                 <span className={`truncate ${active ? "font-medium" : ""}`}>{agent.title}</span>
               </div>
               <button

@@ -21,6 +21,7 @@ import type {
   SessionTask,
 } from "../shared/protocol";
 import { formatBytes, formatDurationMs } from "../shared/formatStats";
+import { WorkingSpinner } from "./WorkingSpinner";
 
 interface ChatSessionDockProps {
   meta: ChatSessionMeta;
@@ -245,15 +246,15 @@ const TodoPanelStrip: React.FC<{ tasks: SessionTask[] }> = ({ tasks }) => {
                 key={task.id}
                 className="flex items-start gap-2 px-3 py-1.5 text-[12px] leading-[1.4]"
               >
-                <span
-                  className={`mt-1.5 h-2 w-2 shrink-0 ${
-                    isDone
-                      ? "bg-done"
-                      : isActive
-                        ? "bg-working animate-pulse"
-                        : "border border-line-strong bg-transparent"
-                  }`}
-                />
+                {isActive ? (
+                  <WorkingSpinner className="mt-0.5" />
+                ) : (
+                  <span
+                    className={`mt-1.5 h-2 w-2 shrink-0 ${
+                      isDone ? "bg-done" : "border border-line-strong bg-transparent"
+                    }`}
+                  />
+                )}
                 <span className="shrink-0 font-mono text-[10.5px] text-ink-faint">
                   #{task.id}
                 </span>
@@ -351,19 +352,21 @@ const SubagentsHeaderAction: React.FC<{
     return (
       <div key={sub.id} className="px-3 py-2 text-[12px]">
         <div className="flex items-start gap-2">
-          <span
-            className={`mt-1.5 h-2 w-2 shrink-0 ${
-              isRunning
-                ? "bg-working animate-pulse"
-                : isQueued
+          {isRunning ? (
+            <WorkingSpinner className="mt-0.5" />
+          ) : (
+            <span
+              className={`mt-1.5 h-2 w-2 shrink-0 ${
+                isQueued
                   ? "border border-working bg-transparent"
                   : isDone
                     ? "bg-done"
                     : isErr
                       ? "bg-danger"
                       : "bg-ink-faint"
-            }`}
-          />
+              }`}
+            />
+          )}
           <button
             type="button"
             disabled={!hasDetail}
@@ -446,7 +449,7 @@ const SubagentsHeaderAction: React.FC<{
         <span className="relative inline-flex items-center">
           <Bot className={`h-3.5 w-3.5 ${liveRows.length > 0 ? "text-working" : "text-ink-muted"}`} />
         </span>
-        {liveRows.length > 0 && <span className="h-1.5 w-1.5 bg-working animate-pulse" />}
+        {liveRows.length > 0 && <WorkingSpinner />}
         <span className="font-mono text-[11px] tabular-nums">{triggerLabel}</span>
         <ChevronDown
           className={`h-3 w-3 text-ink-muted transition-transform ${open ? "rotate-180" : ""}`}
@@ -605,17 +608,15 @@ const BackgroundJobsHeaderAction: React.FC<{
     return (
       <div key={job.id} className="px-3 py-2 text-[12px]">
         <div className="flex items-start gap-2">
-          <span
-            className={`mt-1.5 h-2 w-2 shrink-0 ${
-              isRunning
-                ? "bg-working animate-pulse"
-                : isDone
-                  ? "bg-done"
-                  : isErr
-                    ? "bg-danger"
-                    : "bg-ink-faint"
-            }`}
-          />
+          {isRunning ? (
+            <WorkingSpinner className="mt-0.5" />
+          ) : (
+            <span
+              className={`mt-1.5 h-2 w-2 shrink-0 ${
+                isDone ? "bg-done" : isErr ? "bg-danger" : "bg-ink-faint"
+              }`}
+            />
+          )}
           <button
             type="button"
             onClick={() => setExpandedId((cur) => (cur === job.id ? null : job.id))}
@@ -698,7 +699,7 @@ const BackgroundJobsHeaderAction: React.FC<{
         }`}
       >
         <Layers className={`h-3.5 w-3.5 ${liveRows.length > 0 ? "text-working" : "text-ink-muted"}`} />
-        {liveRows.length > 0 && <span className="h-1.5 w-1.5 bg-working animate-pulse" />}
+        {liveRows.length > 0 && <WorkingSpinner />}
         <span className="font-mono text-[11px] tabular-nums">{triggerLabel}</span>
         <ChevronDown
           className={`h-3 w-3 text-ink-muted transition-transform ${open ? "rotate-180" : ""}`}

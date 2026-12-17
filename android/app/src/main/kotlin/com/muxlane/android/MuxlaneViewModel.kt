@@ -94,7 +94,8 @@ data class UiState(
     val workspaceQuery: String = "",
     val agentGroupBy: AgentGroupBy = AgentGroupBy.STATUS,
     val agentsNeedsYouOnly: Boolean = false,
-    val collapsedProjects: Set<String> = emptySet(),
+    val projectCollapsedOverrides: Map<String, Boolean> = emptyMap(),
+    val emptyProjectsExpanded: Boolean = false,
     val terminalTextScale: Float = 1.0f,
     val chatTextScale: Float = 1.0f,
     val chatSessions: Map<String, ChatSessionSummary> = emptyMap(),
@@ -514,10 +515,14 @@ class MuxlaneSession(private val app: Application) {
         _state.value = _state.value.copy(agentsNeedsYouOnly = !_state.value.agentsNeedsYouOnly)
     }
 
-    fun toggleProjectCollapsed(projectId: String) {
-        val current = _state.value.collapsedProjects
-        val next = if (projectId in current) current - projectId else current + projectId
-        _state.value = _state.value.copy(collapsedProjects = next)
+    fun toggleProjectCollapsed(projectId: String, currentlyCollapsed: Boolean) {
+        _state.value = _state.value.copy(
+            projectCollapsedOverrides = _state.value.projectCollapsedOverrides + (projectId to !currentlyCollapsed),
+        )
+    }
+
+    fun toggleEmptyProjectsExpanded() {
+        _state.value = _state.value.copy(emptyProjectsExpanded = !_state.value.emptyProjectsExpanded)
     }
 
     fun setTerminalTextScale(scale: Float) {
@@ -726,7 +731,12 @@ class MuxlaneSession(private val app: Application) {
             val spawned = response.result?.let {
                 runCatching { muxlaneJson.decodeFromJsonElement(AgentInstance.serializer(), it) }.getOrNull()
             }
-            _state.value = _state.value.copy(spawnProject = null, presets = emptyList(), error = null)
+            _state.value = _state.value.copy(
+                spawnProject = null,
+                presets = emptyList(),
+                projectCollapsedOverrides = _state.value.projectCollapsedOverrides - project,
+                error = null,
+            )
             refreshSnapshot()
             if (spawned != null) openAgent(spawned.id)
         }
@@ -760,7 +770,12 @@ class MuxlaneSession(private val app: Application) {
                 AgentInstance.serializer(),
                 response.result ?: error(response.error?.message ?: "无法创建对话会话"),
             )
-            _state.value = _state.value.copy(spawnProject = null, presets = emptyList(), error = null)
+            _state.value = _state.value.copy(
+                spawnProject = null,
+                presets = emptyList(),
+                projectCollapsedOverrides = _state.value.projectCollapsedOverrides - project,
+                error = null,
+            )
             refreshSnapshot()
             refreshChatList()
             openAgent(spawned.id)
@@ -1068,8 +1083,9 @@ class MuxlaneSession(private val app: Application) {
         replayId = null
         nextChunk = 0
         if (result.replayB64.isNotEmpty()) terminal.write(b64Decode(result.replayB64))
-        // Pocket Studio sends the current emulator size once the stream is ready.
-        // This also covers a resize that happened while disconnected.
+        // Reset lastRemoteResize after subscription completes so any concurrent layout
+        // resize during TERM_SUBSCRIBE cannot suppress the post-subscribe resize sync.
+        lastRemoteResize = null
         sendResizeIfNeeded(agent, terminal.cols, terminal.rows)
         markSeen(agent)
         redrawTerminal()
@@ -1192,7 +1208,9 @@ class MuxlaneViewModel(app: Application) : AndroidViewModel(app) {
     fun setWorkspaceQuery(query: String) = session.setWorkspaceQuery(query)
     fun setAgentGroupBy(groupBy: AgentGroupBy) = session.setAgentGroupBy(groupBy)
     fun toggleAgentsNeedsYouOnly() = session.toggleAgentsNeedsYouOnly()
-    fun toggleProjectCollapsed(projectId: String) = session.toggleProjectCollapsed(projectId)
+    fun toggleProjectCollapsed(projectId: String, currentlyCollapsed: Boolean) =
+        session.toggleProjectCollapsed(projectId, currentlyCollapsed)
+    fun toggleEmptyProjectsExpanded() = session.toggleEmptyProjectsExpanded()
     fun setTerminalTextScale(scale: Float) = session.setTerminalTextScale(scale)
     fun setChatTextScale(scale: Float) = session.setChatTextScale(scale)
     fun closeAgent() = session.closeAgent()

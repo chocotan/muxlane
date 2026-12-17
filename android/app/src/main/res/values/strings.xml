@@ -107,7 +107,7 @@
     <string name="initial_prompt_hint">可选：首条发送指令（Pi / ACP 对话）</string>
     <string name="see_all">查看全部</string>
     <string name="idle_fold_count">%1$d 个空闲会话</string>
-    <string name="terminal_live_input_hint">实时输入（支持中文与 Ctrl/Alt 组合键）</string>
+    <string name="terminal_live_input_hint">点击终端直接输入</string>
     <string name="terminal_more_keys">更多按键</string>
     <string name="terminal_reclaim_size">适配终端列宽</string>
     <string name="text_size_settings">字号调整</string>

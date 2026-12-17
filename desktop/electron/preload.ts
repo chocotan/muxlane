@@ -30,8 +30,8 @@ const api: MuxlaneDesktopBridge = {
   writeClipboardText(text: string, opts?: { alsoSelection?: boolean }): Promise<void> {
     return ipcRenderer.invoke("muxlane:clipboard-write", text, opts?.alsoSelection === true);
   },
-  readClipboardText(): Promise<string> {
-    return ipcRenderer.invoke("muxlane:clipboard-read");
+  readTerminalClipboard(hostId: string, imageOnly: boolean): Promise<string> {
+    return ipcRenderer.invoke("muxlane:terminal-clipboard", hostId, imageOnly);
   },
   setZoomFactor(factor: number): void {
     const clamped = Math.min(1.5, Math.max(0.75, factor));

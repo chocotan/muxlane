@@ -1251,7 +1251,7 @@ impl MuxlaneServer {
     {
         let (read_half, mut write_half) = tokio::io::split(stream);
         let (frame_tx, mut frame_rx) = mpsc::channel(64);
-        tokio::spawn(async move {
+        let reader_task = tokio::spawn(async move {
             let mut reader = tokio::io::BufReader::new(read_half);
             loop {
                 let frame = read_frame(&mut reader).await;
@@ -1319,9 +1319,9 @@ impl MuxlaneServer {
                         let req: Request = match serde_json::from_value(value) {
                             Ok(req) => req,
                             Err(error) => {
-                                send_rpc_frame(
+                                send_response_frame(
                                     &mut write_half,
-                                    e2ee.as_mut(),
+                                    &mut e2ee,
                                     &Response::err(0, "bad_request", error.to_string()),
                                 )
                                 .await?;
@@ -1329,9 +1329,9 @@ impl MuxlaneServer {
                             }
                         };
                         if require_pair && !paired && req.method != methods::PAIR_BEGIN {
-                            send_rpc_frame(
+                            send_response_frame(
                                 &mut write_half,
-                                e2ee.as_mut(),
+                                &mut e2ee,
                                 &Response::err(req.id, "unauthorized", "pair.begin required"),
                             )
                             .await?;
@@ -1398,7 +1398,7 @@ impl MuxlaneServer {
                         if method == methods::PAIR_BEGIN && response.error.is_none() {
                             paired = true;
                         }
-                        send_rpc_frame(&mut write_half, e2ee.as_mut(), &response).await?;
+                        send_response_frame(&mut write_half, &mut e2ee, &response).await?;
                         if let Some(next_e2ee) = pending_e2ee {
                             e2ee = Some(next_e2ee);
                         }
@@ -1410,7 +1410,7 @@ impl MuxlaneServer {
                     Some(Err(error)) => return Err(error.into()),
                 },
                 event = ev_rx.recv() => match event {
-                    Some(message) => send_rpc_frame(&mut write_half, e2ee.as_mut(), &message).await?,
+                    Some(message) => send_event_frame(&mut write_half, &mut e2ee, &message).await?,
                     None => break,
                 },
                 status = async {
@@ -1419,7 +1419,7 @@ impl MuxlaneServer {
                         None => std::future::pending().await,
                     }
                 } => match status {
-                    Ok(message) => send_rpc_frame(&mut write_half, e2ee.as_mut(), &message).await?,
+                    Ok(message) => send_event_frame(&mut write_half, &mut e2ee, &message).await?,
                     // 漏了边沿通知：补一次全量同步信号，让对端重拉快照。
                     Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => {
                         let _ = ev_tx.try_send(EventMsg::new(
@@ -1442,6 +1442,9 @@ impl MuxlaneServer {
                 else => break,
             }
         }
+        // 断开后必须放掉读半边：reader task 持有 stream 的一半，不 abort 的话客户端
+        // 收不到 EOF，只能干等 30s RPC 超时才察觉连接已死。
+        reader_task.abort();
         if !connection_subs.is_empty() {
             let mut subs = self.subs.lock().await;
             for id in connection_subs {
@@ -1600,5 +1603,55 @@ where
     } else {
         write_frame(writer, value).await?;
     }
+    Ok(())
+}
+
+fn is_frame_too_large(error: &anyhow::Error) -> bool {
+    matches!(
+        error.downcast_ref::<muxlane_core::Error>(),
+        Some(muxlane_core::Error::FrameTooLarge { .. })
+    )
+}
+
+/// 响应超限只降级成错误帧：一帧太大不能连坐整条连接（否则客户端会一直重连重试）。
+async fn send_response_frame<W>(
+    writer: &mut W,
+    e2ee: &mut Option<muxlane_core::e2ee::E2eeSession>,
+    response: &Response,
+) -> anyhow::Result<()>
+where
+    W: AsyncWrite + Unpin,
+{
+    let Err(error) = send_rpc_frame(writer, e2ee.as_mut(), response).await else {
+        return Ok(());
+    };
+    if !is_frame_too_large(&error) {
+        return Err(error);
+    }
+    tracing::warn!(id = response.id, error = %error, "rpc response exceeds frame limit");
+    let fallback = Response::err(
+        response.id,
+        "frame_too_large",
+        format!("响应帧超过协议上限: {error}"),
+    );
+    send_rpc_frame(writer, e2ee.as_mut(), &fallback).await
+}
+
+/// 事件超限丢弃并告警；订阅端靠 resync 重建，不能因为一帧大结果断掉整条连接。
+async fn send_event_frame<W>(
+    writer: &mut W,
+    e2ee: &mut Option<muxlane_core::e2ee::E2eeSession>,
+    message: &EventMsg,
+) -> anyhow::Result<()>
+where
+    W: AsyncWrite + Unpin,
+{
+    let Err(error) = send_rpc_frame(writer, e2ee.as_mut(), message).await else {
+        return Ok(());
+    };
+    if !is_frame_too_large(&error) {
+        return Err(error);
+    }
+    tracing::warn!(event = %message.event, error = %error, "dropping oversized event frame");
     Ok(())
 }

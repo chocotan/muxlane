@@ -364,6 +364,47 @@ internal fun SquareStepIndicator(
     }
 }
 
+private val WorkingSpinnerLeftCol = intArrayOf(0, 7, 6, 5)
+private val WorkingSpinnerRightCol = intArrayOf(1, 2, 3, 4)
+
+@Composable
+internal fun WorkingDotSpinner(
+    color: Color = MuxCobalt,
+    modifier: Modifier = Modifier,
+) {
+    var frame by remember { mutableIntStateOf(0) }
+    LaunchedEffect(Unit) {
+        while (true) {
+            delay(125)
+            frame = (frame + 1) % 8
+        }
+    }
+    Row(
+        modifier = modifier.size(14.dp),
+        horizontalArrangement = Arrangement.spacedBy(2.5.dp, Alignment.CenterHorizontally),
+        verticalAlignment = Alignment.CenterVertically,
+    ) {
+        Column(verticalArrangement = Arrangement.spacedBy(1.5.dp)) {
+            WorkingSpinnerLeftCol.forEach { idx ->
+                Box(
+                    Modifier
+                        .size(2.5.dp)
+                        .background(color.copy(alpha = if (idx == frame) 0.15f else 1f), Square),
+                )
+            }
+        }
+        Column(verticalArrangement = Arrangement.spacedBy(1.5.dp)) {
+            WorkingSpinnerRightCol.forEach { idx ->
+                Box(
+                    Modifier
+                        .size(2.5.dp)
+                        .background(color.copy(alpha = if (idx == frame) 0.15f else 1f), Square),
+                )
+            }
+        }
+    }
+}
+
 @Composable
 internal fun ErrorPanel(error: String?, modifier: Modifier = Modifier) {
     if (error.isNullOrBlank()) return

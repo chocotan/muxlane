@@ -71,9 +71,11 @@ import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.text.AnnotatedString
 import androidx.compose.ui.text.SpanStyle
+import androidx.compose.ui.text.TextRange
 import androidx.compose.ui.text.buildAnnotatedString
 import androidx.compose.ui.text.font.FontStyle
 import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.input.TextFieldValue
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.text.withStyle
 import androidx.compose.ui.unit.dp
@@ -257,11 +259,11 @@ internal fun ChatTimelinePane(
     val expandedClusters = remember(agentId) { mutableStateMapOf<String, Boolean>() }
     val expandedThinking = remember(agentId) { mutableStateMapOf<String, Boolean>() }
     var lightboxAttachment by remember(agentId) { mutableStateOf<ChatAttachment?>(null) }
-    var draft by remember(agentId) { mutableStateOf("") }
+    var draft by remember(agentId) { mutableStateOf(TextFieldValue("")) }
     var steerWhenStreaming by remember(agentId) { mutableStateOf(true) }
-    val draftSlashQuery = remember(draft) {
-        if (draft.startsWith("/") && !draft.contains('\n') && !draft.contains(' ')) {
-            draft.removePrefix("/")
+    val draftSlashQuery = remember(draft.text) {
+        if (draft.text.startsWith("/") && !draft.text.contains('\n') && !draft.text.contains(' ')) {
+            draft.text.removePrefix("/")
         } else {
             null
         }
@@ -454,14 +456,15 @@ internal fun ChatTimelinePane(
                         onDismissSlash()
                         when (cmd.name) {
                             "abort" -> {
-                                draft = ""
+                                draft = TextFieldValue("", TextRange.Zero, composition = null)
                                 model.abortChat()
                             }
                             else -> {
                                 if (!cmd.argumentHint.isNullOrBlank()) {
-                                    draft = "/${cmd.name} "
+                                    val inserted = "/${cmd.name} "
+                                    draft = TextFieldValue(inserted, TextRange(inserted.length), composition = null)
                                 } else {
-                                    draft = ""
+                                    draft = TextFieldValue("", TextRange.Zero, composition = null)
                                     model.sendChatPrompt("/${cmd.name}", steer = steerWhenStreaming)
                                 }
                             }
@@ -483,10 +486,10 @@ internal fun ChatTimelinePane(
                 slashOpen = effectiveSlashOpen,
                 onToggleSlash = onToggleSlash,
                 onSend = { steer ->
-                    val text = draft.trim()
+                    val text = draft.text.trim()
                     if (text.isNotEmpty()) {
+                        draft = TextFieldValue("", TextRange.Zero, composition = null)
                         model.sendChatPrompt(text, steer = steer)
-                        draft = ""
                     }
                 },
                 onAbort = model::abortChat,
@@ -2018,8 +2021,8 @@ private fun SlashQuickMenu(
 
 @Composable
 private fun ChatComposerBar(
-    draft: String,
-    onDraftChange: (String) -> Unit,
+    draft: TextFieldValue,
+    onDraftChange: (TextFieldValue) -> Unit,
     inputEnabled: Boolean,
     isStreaming: Boolean,
     steerWhenStreaming: Boolean,
@@ -2082,7 +2085,7 @@ private fun ChatComposerBar(
                                     color = if (steerWhenStreaming) MuxCobalt else MuxFg1,
                                 )
                             }
-                            if (draft.isNotBlank()) {
+                            if (draft.text.isNotBlank()) {
                                 Box(
                                     Modifier
                                         .background(MuxErrorBg, Square)
@@ -2136,7 +2139,7 @@ private fun ChatComposerBar(
                         .border(BorderStroke(1.dp, MuxControlLine), Square)
                         .padding(horizontal = 11.dp, vertical = 9.dp),
                     decorationBox = { inner ->
-                        if (draft.isEmpty()) {
+                        if (draft.text.isEmpty()) {
                             Text(
                                 if (inputEnabled) stringResource(R.string.chat_input_hint) else "当前会话只读",
                                 style = MaterialTheme.typography.bodyMedium,
@@ -2148,7 +2151,7 @@ private fun ChatComposerBar(
                         inner()
                     },
                 )
-                if (isStreaming && draft.isBlank() && inputEnabled) {
+                if (isStreaming && draft.text.isBlank() && inputEnabled) {
                     OutlinedButton(
                         onClick = onAbort,
                         shape = Square,
@@ -2159,7 +2162,7 @@ private fun ChatComposerBar(
                 } else {
                     Button(
                         onClick = { onSend(if (isStreaming) steerWhenStreaming else false) },
-                        enabled = inputEnabled && draft.isNotBlank(),
+                        enabled = inputEnabled && draft.text.isNotBlank(),
                         shape = Square,
                         colors = ButtonDefaults.buttonColors(
                             containerColor = MuxAccent,

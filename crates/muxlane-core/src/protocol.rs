@@ -5,7 +5,10 @@ use base64::Engine;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
-pub const MAX_FRAME: usize = 1024 * 1024; // 1 MiB
+// 单个 JSON 帧上限。旧值 1 MiB 太容易被单个聊天历史/终端快照/巨量输出撑破，
+// 而一帧超限会拖死整条连接（客户端只会看到连接断开）。8 MiB 能盖住 4 MiB 回放缓冲
+// 的 base64 峰值，同时不至于让单连接缓冲区失控。
+pub const MAX_FRAME: usize = 8 * 1024 * 1024;
 /// Raw PTY bytes per replay event. Base64 and JSON overhead remain below MAX_FRAME.
 pub const TERM_REPLAY_CHUNK_SIZE: usize = 256 * 1024;
 pub const PROTOCOL_VERSION: u32 = 2;
