@@ -13,6 +13,17 @@ import javax.crypto.KeyGenerator
 import javax.crypto.SecretKey
 import javax.crypto.spec.GCMParameterSpec
 
+data class PersistedSettings(
+    val themeMode: AppThemeMode = AppThemeMode.SYSTEM,
+    val terminalThemeMode: TerminalThemeMode = TerminalThemeMode.MATCH_APP,
+    val chatTextScale: Float = 1.0f,
+    val terminalTextScale: Float = 1.0f,
+    val browseMode: WorkspaceBrowseMode = WorkspaceBrowseMode.TREE,
+    val emptyProjectsExpanded: Boolean = false,
+    val notificationPromptDismissed: Boolean = false,
+    val quickCommands: List<QuickCommandItem> = defaultQuickCommands(),
+)
+
 class PrefsStore(context: Context) {
     private val prefs = context.getSharedPreferences("muxlane", Context.MODE_PRIVATE)
 
@@ -58,6 +69,56 @@ class PrefsStore(context: Context) {
         prefs.edit().apply {
             if (hostId == null) remove(ACTIVE_HOST) else putString(ACTIVE_HOST, hostId)
         }.apply()
+    }
+
+    fun loadSettings(): PersistedSettings {
+        val customCmds = prefs.getString(QUICK_COMMANDS, null)?.let(::decodeQuickCommands)
+        return PersistedSettings(
+            themeMode = AppThemeMode.fromKey(prefs.getString(THEME_MODE, null)),
+            terminalThemeMode = TerminalThemeMode.fromKey(prefs.getString(TERMINAL_THEME_MODE, null)),
+            chatTextScale = prefs.getFloat(CHAT_TEXT_SCALE, 1.0f).coerceIn(0.85f, 1.4f),
+            terminalTextScale = prefs.getFloat(TERMINAL_TEXT_SCALE, 1.0f).coerceIn(0.7f, 1.65f),
+            browseMode = WorkspaceBrowseMode.fromKey(prefs.getString(BROWSE_MODE, null)),
+            emptyProjectsExpanded = prefs.getBoolean(EMPTY_PROJECTS_EXPANDED, false),
+            notificationPromptDismissed = prefs.getBoolean(NOTIFICATION_PROMPT_DISMISSED, false),
+            quickCommands = customCmds ?: defaultQuickCommands(),
+        )
+    }
+
+    fun setThemeMode(mode: AppThemeMode) {
+        prefs.edit().putString(THEME_MODE, mode.storageKey).apply()
+    }
+
+    fun setTerminalThemeMode(mode: TerminalThemeMode) {
+        prefs.edit().putString(TERMINAL_THEME_MODE, mode.storageKey).apply()
+    }
+
+    fun setChatTextScale(scale: Float) {
+        prefs.edit().putFloat(CHAT_TEXT_SCALE, scale.coerceIn(0.85f, 1.4f)).apply()
+    }
+
+    fun setTerminalTextScale(scale: Float) {
+        prefs.edit().putFloat(TERMINAL_TEXT_SCALE, scale.coerceIn(0.7f, 1.65f)).apply()
+    }
+
+    fun setBrowseMode(mode: WorkspaceBrowseMode) {
+        prefs.edit().putString(BROWSE_MODE, mode.storageKey).apply()
+    }
+
+    fun setEmptyProjectsExpanded(expanded: Boolean) {
+        prefs.edit().putBoolean(EMPTY_PROJECTS_EXPANDED, expanded).apply()
+    }
+
+    fun setNotificationPromptDismissed(dismissed: Boolean) {
+        prefs.edit().putBoolean(NOTIFICATION_PROMPT_DISMISSED, dismissed).apply()
+    }
+
+    fun saveQuickCommands(items: List<QuickCommandItem>) {
+        prefs.edit().putString(QUICK_COMMANDS, encodeQuickCommands(items)).apply()
+    }
+
+    fun resetQuickCommands() {
+        prefs.edit().remove(QUICK_COMMANDS).apply()
     }
 
     private fun writeAll(pairings: List<Pairing>) {
@@ -141,7 +202,51 @@ class PrefsStore(context: Context) {
     private companion object {
         const val PAIRINGS = "pairings_v2"
         const val ACTIVE_HOST = "active_host_id"
+        const val THEME_MODE = "ui_theme_mode"
+        const val TERMINAL_THEME_MODE = "ui_terminal_theme_mode"
+        const val CHAT_TEXT_SCALE = "ui_chat_text_scale"
+        const val TERMINAL_TEXT_SCALE = "ui_terminal_text_scale"
+        const val BROWSE_MODE = "ui_browse_mode"
+        const val EMPTY_PROJECTS_EXPANDED = "ui_empty_projects_expanded"
+        const val NOTIFICATION_PROMPT_DISMISSED = "ui_notification_prompt_dismissed"
+        const val QUICK_COMMANDS = "ui_quick_commands_v1"
         const val KEY_ALIAS = "muxlane-pairing-token"
         const val TRANSFORMATION = "AES/GCM/NoPadding"
     }
 }
+
+internal fun encodeQuickCommands(items: List<QuickCommandItem>): String {
+    val array = JSONArray()
+    items.forEach { item ->
+        array.put(
+            JSONObject()
+                .put("id", item.id)
+                .put("label", item.label)
+                .put("command", item.command)
+                .put("for_chat", item.forChat)
+                .put("for_terminal", item.forTerminal),
+        )
+    }
+    return array.toString()
+}
+
+internal fun decodeQuickCommands(raw: String): List<QuickCommandItem>? = runCatching {
+    val array = JSONArray(raw)
+    buildList {
+        for (i in 0 until array.length()) {
+            val obj = array.getJSONObject(i)
+            val id = obj.optString("id").takeIf { it.isNotBlank() } ?: continue
+            val label = obj.optString("label").takeIf { it.isNotBlank() } ?: continue
+            val command = obj.optString("command").takeIf { it.isNotBlank() } ?: continue
+            add(
+                QuickCommandItem(
+                    id = id,
+                    label = label,
+                    command = command,
+                    forChat = obj.optBoolean("for_chat", false),
+                    forTerminal = obj.optBoolean("for_terminal", false),
+                ),
+            )
+        }
+    }
+}.getOrNull()

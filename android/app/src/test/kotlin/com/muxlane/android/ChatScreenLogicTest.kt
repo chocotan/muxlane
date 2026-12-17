@@ -1,5 +1,13 @@
 package com.muxlane.android
 
+import com.muxlane.android.ui.chat.MarkdownBlock
+import com.muxlane.android.ui.chat.MobileTimelineItem
+import com.muxlane.android.ui.chat.buildMobileTimelineItems
+import com.muxlane.android.ui.chat.filterMobileSlashCommands
+import com.muxlane.android.ui.chat.formatMessageUsage
+import com.muxlane.android.ui.chat.parseApprovalPrompt
+import com.muxlane.android.ui.chat.parseMarkdownBlocks
+import com.muxlane.android.ui.chat.toggleMultiSelectNumber
 import muxlane.chat.TimelineEntry
 import muxlane.chat.ToolCallKind
 import org.junit.Assert.assertEquals
@@ -26,28 +34,43 @@ class ChatScreenLogicTest {
     }
 
     @Test
-    fun parseMarkdownBlocksSeparatesHeadingsCodeQuotesAndLists() {
+    fun parseMarkdownBlocksSeparatesHeadingsCodeQuotesListsRulesAndTables() {
         val md = """
             ## Overview
             First paragraph line.
+
+            ---
 
             > quoted note
 
             - first item
             - second item
 
+            | File | Status |
+            | --- | --- |
+            | Theme.kt | Done |
+            | Chat.kt | Pass |
+
             ```rust
             fn main() {}
             ```
         """.trimIndent()
         val blocks = parseMarkdownBlocks(md)
-        assertEquals(6, blocks.size)
+        assertEquals(8, blocks.size)
         assertEquals(MarkdownBlock.Heading(2, "Overview"), blocks[0])
         assertEquals(MarkdownBlock.Paragraph("First paragraph line."), blocks[1])
-        assertEquals(MarkdownBlock.Quote("quoted note"), blocks[2])
-        assertEquals(MarkdownBlock.BulletItem("•", "first item"), blocks[3])
-        assertEquals(MarkdownBlock.BulletItem("•", "second item"), blocks[4])
-        assertEquals(MarkdownBlock.CodeBlock("rust", "fn main() {}"), blocks[5])
+        assertEquals(MarkdownBlock.HorizontalRule, blocks[2])
+        assertEquals(MarkdownBlock.Quote("quoted note"), blocks[3])
+        assertEquals(MarkdownBlock.BulletItem("•", "first item"), blocks[4])
+        assertEquals(MarkdownBlock.BulletItem("•", "second item"), blocks[5])
+        assertEquals(
+            MarkdownBlock.Table(
+                headers = listOf("File", "Status"),
+                rows = listOf(listOf("Theme.kt", "Done"), listOf("Chat.kt", "Pass")),
+            ),
+            blocks[6],
+        )
+        assertEquals(MarkdownBlock.CodeBlock("rust", "fn main() {}"), blocks[7])
     }
 
     @Test

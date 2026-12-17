@@ -12,6 +12,7 @@ import android.view.inputmethod.BaseInputConnection
 import android.view.inputmethod.EditorInfo
 import android.view.inputmethod.InputConnection
 import android.view.inputmethod.InputMethodManager
+import com.muxlane.android.ui.terminal.applyTerminalModifiers
 
 /** Keyboard endpoint for the terminal. Only an unfinished IME composition is stored locally. */
 internal class TerminalInputView(context: Context) : View(context) {

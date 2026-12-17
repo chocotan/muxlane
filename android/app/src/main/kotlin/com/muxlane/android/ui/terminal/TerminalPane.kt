@@ -1,10 +1,16 @@
-package com.muxlane.android
+package com.muxlane.android.ui.terminal
 
+import android.content.ClipboardManager
+import android.content.Context
+import androidx.compose.animation.AnimatedVisibility
 import androidx.compose.animation.core.RepeatMode
 import androidx.compose.animation.core.animateFloat
 import androidx.compose.animation.core.infiniteRepeatable
 import androidx.compose.animation.core.keyframes
 import androidx.compose.animation.core.rememberInfiniteTransition
+import androidx.compose.animation.core.tween
+import androidx.compose.animation.fadeIn
+import androidx.compose.animation.fadeOut
 import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.Canvas
 import androidx.compose.foundation.background
@@ -20,7 +26,6 @@ import androidx.compose.foundation.interaction.MutableInteractionSource
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
-import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.RowScope
 import androidx.compose.foundation.layout.WindowInsets
@@ -39,6 +44,7 @@ import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.outlined.KeyboardArrowLeft
 import androidx.compose.material.icons.automirrored.outlined.KeyboardArrowRight
 import androidx.compose.material.icons.automirrored.outlined.KeyboardReturn
+import androidx.compose.material.icons.outlined.ContentPaste
 import androidx.compose.material.icons.outlined.Keyboard
 import androidx.compose.material.icons.outlined.KeyboardArrowDown
 import androidx.compose.material.icons.outlined.KeyboardArrowUp
@@ -70,10 +76,12 @@ import androidx.compose.ui.graphics.drawscope.drawIntoCanvas
 import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.graphics.nativeCanvas
 import androidx.compose.ui.graphics.toArgb
+import androidx.compose.ui.graphics.vector.ImageVector
 import androidx.compose.ui.hapticfeedback.HapticFeedbackType
 import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.input.pointer.positionChange
 import androidx.compose.ui.layout.onSizeChanged
+import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.platform.LocalHapticFeedback
 import androidx.compose.ui.platform.LocalView
@@ -84,8 +92,40 @@ import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.em
 import androidx.compose.ui.unit.sp
 import androidx.compose.ui.viewinterop.AndroidView
+import com.muxlane.android.LightTerminalPalette
+import com.muxlane.android.MonoFamily
+import com.muxlane.android.MuxMotion
+import com.muxlane.android.MuxTheme
+import com.muxlane.android.MuxlaneViewModel
+import com.muxlane.android.R
+import com.muxlane.android.Square
+import com.muxlane.android.TabularNumberFeature
+import com.muxlane.android.TerminalInputView
+import com.muxlane.android.TerminalPalette
+import com.muxlane.android.ToastLevel
+import com.muxlane.android.UiState
+import com.muxlane.android.ui.components.StatusNoticeBanner
+import kotlinx.coroutines.delay
+import muxlane.term.DEFAULT_BG
+import muxlane.term.DEFAULT_FG
 import muxlane.term.VirtualTerminal
 import kotlin.math.floor
+import kotlin.math.roundToInt
+
+internal enum class ModifierKeyState {
+    OFF,
+    ONE_SHOT,
+    LOCKED,
+}
+
+internal fun cycleModifierState(current: ModifierKeyState): ModifierKeyState = when (current) {
+    ModifierKeyState.OFF -> ModifierKeyState.ONE_SHOT
+    ModifierKeyState.ONE_SHOT -> ModifierKeyState.LOCKED
+    ModifierKeyState.LOCKED -> ModifierKeyState.OFF
+}
+
+internal fun consumeOneShotModifier(current: ModifierKeyState): ModifierKeyState =
+    if (current == ModifierKeyState.ONE_SHOT) ModifierKeyState.OFF else current
 
 @Composable
 internal fun TerminalPane(
@@ -94,6 +134,8 @@ internal fun TerminalPane(
     state: UiState,
     modifier: Modifier = Modifier,
 ) {
+    val palette = MuxTheme.terminal
+    val context = LocalContext.current
     val revision by model.terminalRevision.collectAsState()
     val localView = LocalView.current
     var keyboardView by remember(agentId) { mutableStateOf<TerminalInputView?>(null) }
@@ -110,16 +152,37 @@ internal fun TerminalPane(
         model.claimTerminalSize()
     }
 
-    var ctrl by remember(agentId) { mutableStateOf(false) }
-    var alt by remember(agentId) { mutableStateOf(false) }
+    var ctrlState by remember(agentId) { mutableStateOf(ModifierKeyState.OFF) }
+    var altState by remember(agentId) { mutableStateOf(ModifierKeyState.OFF) }
     var showMoreKeys by remember(agentId) { mutableStateOf(false) }
     var dockVisible by remember(agentId) { mutableStateOf(true) }
+    var showHud by remember(agentId) { mutableStateOf(false) }
+    var hudText by remember(agentId) { mutableStateOf("") }
+
+    LaunchedEffect(showHud, hudText) {
+        if (showHud) {
+            delay(1_200)
+            showHud = false
+        }
+    }
 
     fun focusSystemKeyboard() {
         keyboardView?.showKeyboard()
     }
 
-    Column(modifier.fillMaxSize().background(TerminalSurface).imePadding()) {
+    fun pasteFromClipboard() {
+        val cm = context.getSystemService(Context.CLIPBOARD_SERVICE) as ClipboardManager
+        val clip = cm.primaryClip?.getItemAt(0)?.coerceToText(context)?.toString().orEmpty()
+        if (clip.isEmpty()) {
+            model.showToast("剪贴板为空", ToastLevel.INFO)
+            return
+        }
+        val normalized = clip.replace("\r\n", "\n").replace('\n', '\r')
+        model.sendInput(normalized)
+        model.showToast("已粘贴 ${clip.length} 字符", ToastLevel.SUCCESS)
+    }
+
+    Column(modifier.fillMaxSize().background(palette.surface).imePadding()) {
         Box(
             Modifier
                 .weight(1f)
@@ -132,15 +195,24 @@ internal fun TerminalPane(
         ) {
             StableTerminalViewport(
                 model = model,
+                palette = palette,
                 revision = revision,
                 textScale = state.terminalTextScale,
-                onPinchScale = { zoom -> model.setTerminalTextScale(state.terminalTextScale * zoom) },
+                onPinchScale = { zoom ->
+                    val next = (state.terminalTextScale * zoom).coerceIn(0.7f, 1.65f)
+                    model.setTerminalTextScale(next)
+                    hudText = "${model.terminal.cols}×${model.terminal.rows} · ${(next * 100).roundToInt()}%"
+                    showHud = true
+                },
+                onGridChanged = { cols, rows ->
+                    hudText = "${cols}×${rows} · ${(state.terminalTextScale * 100).roundToInt()}%"
+                },
                 modifier = Modifier.fillMaxSize(),
             )
-            // A focusable native keyboard endpoint, with no editable command-line mirror.
+            // Native focusable IME endpoint without mirroring the remote command line.
             androidx.compose.runtime.key(agentId) {
                 AndroidView(
-                    factory = { context -> TerminalInputView(context).also { keyboardView = it } },
+                    factory = { ctx -> TerminalInputView(ctx).also { keyboardView = it } },
                     update = { view ->
                         if (view.isEnabled != state.connected) {
                             view.isEnabled = state.connected
@@ -148,9 +220,14 @@ internal fun TerminalPane(
                         }
                         view.onFocused = model::claimTerminalSize
                         view.onText = { text ->
-                            model.sendInput(applyTerminalModifiers(text, ctrl, alt))
-                            ctrl = false
-                            alt = false
+                            val modified = applyTerminalModifiers(
+                                text,
+                                ctrl = ctrlState != ModifierKeyState.OFF,
+                                alt = altState != ModifierKeyState.OFF,
+                            )
+                            model.sendInput(modified)
+                            ctrlState = consumeOneShotModifier(ctrlState)
+                            altState = consumeOneShotModifier(altState)
                         }
                         view.onKey = { sequence -> model.sendInput(sequence) }
                     },
@@ -163,12 +240,36 @@ internal fun TerminalPane(
                     modifier = Modifier.size(1.dp),
                 )
             }
+
+            androidx.compose.animation.AnimatedVisibility(
+                visible = showHud && hudText.isNotEmpty(),
+                enter = fadeIn(tween(MuxMotion.fastMs)),
+                exit = fadeOut(tween(MuxMotion.fastMs)),
+                modifier = Modifier.align(Alignment.TopEnd).padding(10.dp),
+            ) {
+                Box(
+                    Modifier
+                        .background(palette.dockBg.copy(alpha = 0.92f), Square)
+                        .border(BorderStroke(1.dp, palette.border), Square)
+                        .padding(horizontal = 9.dp, vertical = 4.dp),
+                ) {
+                    Text(
+                        hudText,
+                        style = MaterialTheme.typography.labelSmall.copy(fontFeatureSettings = TabularNumberFeature),
+                        color = palette.foreground,
+                        fontFamily = MonoFamily,
+                    )
+                }
+            }
+
             if (!state.connected) {
                 StatusNoticeBanner(
                     text = stringResource(R.string.terminal_disconnected),
-                    bg = MuxErrorBg,
-                    border = MuxErrorLine,
-                    fg = MuxErrorFg,
+                    bg = palette.dangerBg,
+                    border = palette.dangerBorder,
+                    fg = palette.dangerFg,
+                    actionLabel = stringResource(R.string.retry),
+                    onAction = model::reconnect,
                     modifier = Modifier.align(Alignment.TopCenter).padding(10.dp),
                 )
             }
@@ -176,14 +277,16 @@ internal fun TerminalPane(
 
         if (dockVisible) {
             TerminalCommandDock(
+                palette = palette,
                 enabled = state.connected,
-                ctrl = ctrl,
-                alt = alt,
+                ctrlState = ctrlState,
+                altState = altState,
                 showMoreKeys = showMoreKeys,
-                onToggleCtrl = { ctrl = !ctrl },
-                onToggleAlt = { alt = !alt },
+                onCycleCtrl = { ctrlState = cycleModifierState(ctrlState) },
+                onCycleAlt = { altState = cycleModifierState(altState) },
                 onToggleMoreKeys = { showMoreKeys = !showMoreKeys },
                 onSendRaw = { sequence -> keyboardView?.sendTerminalKey(sequence) },
+                onPaste = ::pasteFromClipboard,
                 onShowKeyboard = ::focusSystemKeyboard,
                 onHideDock = {
                     dockVisible = false
@@ -191,22 +294,31 @@ internal fun TerminalPane(
                 },
             )
         } else {
-            Surface(color = TerminalSurface, contentColor = TerminalForeground) {
+            Surface(color = palette.dockBg, contentColor = palette.foreground) {
                 Row(
                     Modifier
                         .fillMaxWidth()
                         .navigationBarsPadding()
-                        .border(BorderStroke(1.dp, TerminalDivider), Square)
+                        .border(BorderStroke(1.dp, palette.divider), Square)
                         .clickable {
                             dockVisible = true
                             focusSystemKeyboard()
                         }
-                        .padding(horizontal = 12.dp, vertical = 8.dp),
+                        .padding(horizontal = 12.dp, vertical = 10.dp),
                     verticalAlignment = Alignment.CenterVertically,
                     horizontalArrangement = Arrangement.SpaceBetween,
                 ) {
-                    Text("点击终端直接输入 · 点击展开快捷键", style = MaterialTheme.typography.labelMedium, color = TerminalForeground)
-                    Icon(Icons.Outlined.Keyboard, stringResource(R.string.terminal_show_keyboard), tint = TerminalAccent, modifier = Modifier.size(18.dp))
+                    Text(
+                        "点击终端直接输入 · 点此展开快捷键盘",
+                        style = MaterialTheme.typography.labelMedium,
+                        color = palette.foreground,
+                    )
+                    Icon(
+                        Icons.Outlined.Keyboard,
+                        stringResource(R.string.terminal_show_keyboard),
+                        tint = palette.accent,
+                        modifier = Modifier.size(19.dp),
+                    )
                 }
             }
         }
@@ -216,9 +328,11 @@ internal fun TerminalPane(
 @Composable
 private fun StableTerminalViewport(
     model: MuxlaneViewModel,
+    palette: TerminalPalette,
     revision: Long,
     textScale: Float,
     onPinchScale: (Float) -> Unit,
+    onGridChanged: (Int, Int) -> Unit,
     modifier: Modifier = Modifier,
 ) {
     val density = LocalDensity.current
@@ -229,6 +343,7 @@ private fun StableTerminalViewport(
     val fontPx = (14f * textScale.coerceIn(0.7f, 1.65f)) * density.density
     val cellHeight = fontPx * 1.35f
     LaunchedEffect(revision) { scrollRows = scrollRows.coerceAtMost(model.terminal.maxScrollRows) }
+
     Box(
         modifier.clipToBounds().onSizeChanged { size ->
             visibleHeight = size.height
@@ -254,6 +369,7 @@ private fun StableTerminalViewport(
         }
         TerminalCanvas(
             terminal = model.terminal,
+            palette = palette,
             revision = revision,
             fontPx = fontPx,
             scrollRows = scrollRows,
@@ -261,28 +377,51 @@ private fun StableTerminalViewport(
             suppressResize = imeVisible,
             onScroll = model::scrollTerminal,
             onPinchScale = onPinchScale,
-            onResize = model::resize,
+            onResize = { cols, rows ->
+                model.resize(cols, rows)
+                onGridChanged(cols, rows)
+            },
             modifier = canvasModifier,
         )
         if (scrollRows > 0) {
             TextButton(
                 onClick = { scrollRows = 0 },
                 shape = Square,
-                modifier = Modifier.align(Alignment.TopStart).heightIn(min = 42.dp),
+                modifier = Modifier
+                    .align(Alignment.TopStart)
+                    .padding(6.dp)
+                    .background(palette.dockBg, Square)
+                    .border(BorderStroke(1.dp, palette.border), Square)
+                    .heightIn(min = 38.dp),
             ) {
                 Text(
                     stringResource(R.string.terminal_history, scrollRows),
-                    color = TerminalForeground,
+                    color = palette.foreground,
                     fontSize = 12.sp,
+                    fontFamily = MonoFamily,
                 )
             }
         }
     }
 }
 
+private fun mapTerminalArgb(argb: Int, palette: TerminalPalette, isForeground: Boolean): Color {
+    if (!palette.isDark) return Color(argb)
+    if (argb == DEFAULT_BG) return palette.surface
+    if (argb == DEFAULT_FG) return palette.foreground
+    val lightAnsi = LightTerminalPalette.ansi16
+    for (i in lightAnsi.indices) {
+        if (lightAnsi[i] == argb) return Color(palette.ansi16[i])
+    }
+    // Preserve custom 24-bit/256-color cells verbatim; guard pure-black fg on dark bg
+    if (isForeground && argb == 0xFF000000.toInt()) return palette.foreground
+    return Color(argb)
+}
+
 @Composable
 private fun TerminalCanvas(
     terminal: VirtualTerminal,
+    palette: TerminalPalette,
     revision: Long,
     fontPx: Float,
     scrollRows: Int,
@@ -294,6 +433,7 @@ private fun TerminalCanvas(
     modifier: Modifier,
 ) {
     val density = LocalDensity.current
+    val reducedMotion = MuxTheme.reducedMotion
     val monoTypeface = remember { android.graphics.Typeface.create("monospace", android.graphics.Typeface.NORMAL) }
     val symbolTypeface = remember { android.graphics.Typeface.create("sans-serif", android.graphics.Typeface.NORMAL) }
     val paint = remember(fontPx, monoTypeface) {
@@ -304,9 +444,7 @@ private fun TerminalCanvas(
             isSubpixelText = true
         }
     }
-    val cellW = remember(paint, fontPx) {
-        paint.measureText("M").coerceAtLeast(fontPx * 0.55f)
-    }
+    val cellW = remember(paint, fontPx) { paint.measureText("M").coerceAtLeast(fontPx * 0.55f) }
     val cellH = fontPx * 1.35f
     val textBaseline = remember(paint, cellH) {
         val fm = paint.fontMetrics
@@ -325,25 +463,30 @@ private fun TerminalCanvas(
     }
     val currentOnScroll by rememberUpdatedState(onScroll)
     val currentOnPinchScale by rememberUpdatedState(onPinchScale)
-    val infiniteTransition = rememberInfiniteTransition(label = "cursor_blink")
-    val cursorBlinkVisible by infiniteTransition.animateFloat(
-        initialValue = 1f,
-        targetValue = 0f,
-        animationSpec = infiniteRepeatable(
-            animation = keyframes {
-                durationMillis = 1000
-                1f at 0
-                1f at 500
-                0f at 501
-                0f at 1000
-            },
-            repeatMode = RepeatMode.Restart,
-        ),
-        label = "cursor_visible",
-    )
+    val cursorBlinkVisible = if (reducedMotion) {
+        1f
+    } else {
+        val infiniteTransition = rememberInfiniteTransition(label = "cursor_blink")
+        infiniteTransition.animateFloat(
+            initialValue = 1f,
+            targetValue = 0f,
+            animationSpec = infiniteRepeatable(
+                animation = keyframes {
+                    durationMillis = 1000
+                    1f at 0
+                    1f at 500
+                    0f at 501
+                    0f at 1000
+                },
+                repeatMode = RepeatMode.Restart,
+            ),
+            label = "cursor_visible",
+        ).value
+    }
+
     Canvas(
         modifier
-            .background(TerminalSurface)
+            .background(palette.surface)
             .pointerInput(Unit) {
                 detectTransformGestures { _, _, zoom, _ ->
                     if (kotlin.math.abs(zoom - 1f) > 0.02f) {
@@ -354,7 +497,6 @@ private fun TerminalCanvas(
             .pointerInput(cellW, cellH) {
                 awaitEachGesture {
                     val down = awaitFirstDown(requireUnconsumed = false)
-                    // Keep the gesture in its original CLI pane even when the finger crosses a footer.
                     val (col, row) = terminalCellAt(down.position, cellW, cellH, terminal.cols, terminal.rows)
                     var remainder = 0f
                     fun scroll(amount: Float) {
@@ -389,20 +531,26 @@ private fun TerminalCanvas(
             val line = screen[drawRow + startRow]
             for (column in 0 until terminal.cols.coerceAtMost(line.size)) {
                 val cell = line[column]
-                val fg = Color(if (cell.inverse) cell.bg else cell.fg)
-                val bg = Color(if (cell.inverse) cell.fg else cell.bg)
-                if (bg != TerminalSurface) drawRect(bg, Offset(column * cellW, drawRow * cellH), Size(cellW + 0.5f, cellH + 0.5f))
-                if (!cell.isContinuation && cell.ch.isNotEmpty() && cell.ch != " ") drawIntoCanvas { canvas ->
-                    paint.color = fg.toArgb()
-                    val codePoint = cell.ch.codePointAt(0)
-                    paint.typeface = if (codePoint in 0x2600..0x27BF || codePoint >= 0x1F000) {
-                        symbolTypeface
-                    } else {
-                        monoTypeface
+                val rawFg = if (cell.inverse) cell.bg else cell.fg
+                val rawBg = if (cell.inverse) cell.fg else cell.bg
+                val fg = mapTerminalArgb(rawFg, palette, isForeground = true)
+                val bg = mapTerminalArgb(rawBg, palette, isForeground = false)
+                if (bg != palette.surface) {
+                    drawRect(bg, Offset(column * cellW, drawRow * cellH), Size(cellW + 0.5f, cellH + 0.5f))
+                }
+                if (!cell.isContinuation && cell.ch.isNotEmpty() && cell.ch != " ") {
+                    drawIntoCanvas { canvas ->
+                        paint.color = fg.toArgb()
+                        val codePoint = cell.ch.codePointAt(0)
+                        paint.typeface = if (codePoint in 0x2600..0x27BF || codePoint >= 0x1F000) {
+                            symbolTypeface
+                        } else {
+                            monoTypeface
+                        }
+                        paint.isFakeBoldText = cell.bold
+                        paint.isUnderlineText = cell.underline
+                        canvas.nativeCanvas.drawText(cell.ch, column * cellW, drawRow * cellH + textBaseline, paint)
                     }
-                    paint.isFakeBoldText = cell.bold
-                    paint.isUnderlineText = cell.underline
-                    canvas.nativeCanvas.drawText(cell.ch, column * cellW, drawRow * cellH + textBaseline, paint)
                 }
             }
         }
@@ -414,12 +562,12 @@ private fun TerminalCanvas(
                 val cursorCol = cursor.col.coerceIn(0, (terminal.cols - 1).coerceAtLeast(0))
                 val cursorSpan = if (cursorCol + 1 < line.size && line[cursorCol + 1].isContinuation) 2 else 1
                 drawRect(
-                    TerminalAccent.copy(alpha = 0.28f),
+                    palette.accent.copy(alpha = 0.28f),
                     Offset(cursorCol * cellW, cursorRow * cellH),
                     Size(cellW * cursorSpan, cellH),
                 )
                 drawRect(
-                    TerminalAccent,
+                    palette.accent,
                     Offset(cursorCol * cellW, cursorRow * cellH),
                     Size(2.5f * density.density, cellH),
                 )
@@ -430,26 +578,24 @@ private fun TerminalCanvas(
 
 @Composable
 private fun TerminalCommandDock(
+    palette: TerminalPalette,
     enabled: Boolean,
-    ctrl: Boolean,
-    alt: Boolean,
+    ctrlState: ModifierKeyState,
+    altState: ModifierKeyState,
     showMoreKeys: Boolean,
-    onToggleCtrl: () -> Unit,
-    onToggleAlt: () -> Unit,
+    onCycleCtrl: () -> Unit,
+    onCycleAlt: () -> Unit,
     onToggleMoreKeys: () -> Unit,
     onSendRaw: (String) -> Unit,
+    onPaste: () -> Unit,
     onShowKeyboard: () -> Unit,
     onHideDock: () -> Unit,
 ) {
     val haptic = LocalHapticFeedback.current
 
-    Surface(color = MuxBg2, contentColor = TerminalForeground) {
-        Column(
-            Modifier
-                .fillMaxWidth()
-                .navigationBarsPadding(),
-        ) {
-            HorizontalDivider(color = TerminalDivider)
+    Surface(color = palette.dockBg, contentColor = palette.foreground) {
+        Column(Modifier.fillMaxWidth().navigationBarsPadding()) {
+            HorizontalDivider(color = palette.divider)
             if (showMoreKeys) {
                 Row(
                     Modifier
@@ -470,9 +616,12 @@ private fun TerminalCommandDock(
                         "|" to "|",
                         "~" to "~",
                         "&" to "&",
+                        "_" to "_",
+                        "$" to "$",
                     )
                     extras.forEach { (label, seq) ->
                         CompactKeycap(
+                            palette = palette,
                             label = label,
                             enabled = enabled,
                             onClick = {
@@ -482,52 +631,74 @@ private fun TerminalCommandDock(
                         )
                     }
                 }
-                HorizontalDivider(color = TerminalDivider)
+                HorizontalDivider(color = palette.divider)
             }
 
             Row(
                 Modifier.fillMaxWidth().padding(horizontal = 6.dp, vertical = 5.dp),
                 horizontalArrangement = Arrangement.spacedBy(4.dp),
             ) {
-                TacticalKeycap("^C", 1.1f, enabled = enabled, isDanger = true) {
-                    haptic.performHapticFeedback(HapticFeedbackType.TextHandleMove)
+                TacticalKeycap(palette, "^C", 1.05f, enabled = enabled, isDanger = true) {
+                    haptic.performHapticFeedback(HapticFeedbackType.LongPress)
                     onSendRaw("\u0003")
                 }
-                TacticalKeycap("Esc", 1f, enabled = enabled) {
+                TacticalKeycap(palette, "Esc", 1f, enabled = enabled) {
                     haptic.performHapticFeedback(HapticFeedbackType.TextHandleMove)
                     onSendRaw("\u001b")
                 }
-                TacticalKeycap("Tab", 1f, enabled = enabled) {
+                TacticalKeycap(palette, "Tab", 1f, enabled = enabled) {
                     haptic.performHapticFeedback(HapticFeedbackType.TextHandleMove)
                     onSendRaw("\t")
                 }
-                TacticalKeycap("Ctrl", 1.05f, active = ctrl, enabled = enabled, onClick = onToggleCtrl)
-                TacticalKeycap("Alt", 0.95f, active = alt, enabled = enabled, onClick = onToggleAlt)
-                TacticalIconKey(Icons.AutoMirrored.Outlined.KeyboardArrowLeft, "左", 1f, enabled) {
+                TacticalKeycap(
+                    palette = palette,
+                    label = if (ctrlState == ModifierKeyState.LOCKED) "Ctrl*" else "Ctrl",
+                    weight = 1.1f,
+                    active = ctrlState != ModifierKeyState.OFF,
+                    locked = ctrlState == ModifierKeyState.LOCKED,
+                    enabled = enabled,
+                    onClick = {
+                        haptic.performHapticFeedback(HapticFeedbackType.TextHandleMove)
+                        onCycleCtrl()
+                    },
+                )
+                TacticalKeycap(
+                    palette = palette,
+                    label = if (altState == ModifierKeyState.LOCKED) "Alt*" else "Alt",
+                    weight = 1f,
+                    active = altState != ModifierKeyState.OFF,
+                    locked = altState == ModifierKeyState.LOCKED,
+                    enabled = enabled,
+                    onClick = {
+                        haptic.performHapticFeedback(HapticFeedbackType.TextHandleMove)
+                        onCycleAlt()
+                    },
+                )
+                TacticalIconKey(palette, Icons.AutoMirrored.Outlined.KeyboardArrowLeft, "左", 0.95f, enabled) {
                     onSendRaw("\u001b[D")
                 }
-                TacticalIconKey(Icons.Outlined.KeyboardArrowDown, "下", 1f, enabled) {
+                TacticalIconKey(palette, Icons.Outlined.KeyboardArrowDown, "下", 0.95f, enabled) {
                     onSendRaw("\u001b[B")
                 }
-                TacticalIconKey(Icons.Outlined.KeyboardArrowUp, "上", 1f, enabled) {
+                TacticalIconKey(palette, Icons.Outlined.KeyboardArrowUp, "上", 0.95f, enabled) {
                     onSendRaw("\u001b[A")
                 }
-                TacticalIconKey(Icons.AutoMirrored.Outlined.KeyboardArrowRight, "右", 1f, enabled) {
+                TacticalIconKey(palette, Icons.AutoMirrored.Outlined.KeyboardArrowRight, "右", 0.95f, enabled) {
                     onSendRaw("\u001b[C")
                 }
                 Box(
                     Modifier
                         .weight(0.95f)
-                        .height(38.dp)
-                        .background(if (showMoreKeys) TerminalAccent else TerminalKeycap, Square)
-                        .border(BorderStroke(1.dp, if (showMoreKeys) TerminalAccent else TerminalBorder), Square)
+                        .height(40.dp)
+                        .background(if (showMoreKeys) palette.accent else palette.keycap, Square)
+                        .border(BorderStroke(1.dp, if (showMoreKeys) palette.accent else palette.border), Square)
                         .clickable(onClick = onToggleMoreKeys),
                     contentAlignment = Alignment.Center,
                 ) {
                     Icon(
                         Icons.Outlined.MoreHoriz,
                         stringResource(R.string.terminal_more_keys),
-                        tint = if (showMoreKeys) MuxOnAccent else TerminalForeground,
+                        tint = if (showMoreKeys) palette.onAccent else palette.foreground,
                         modifier = Modifier.size(18.dp),
                     )
                 }
@@ -540,39 +711,80 @@ private fun TerminalCommandDock(
                 verticalAlignment = Alignment.CenterVertically,
                 horizontalArrangement = Arrangement.spacedBy(5.dp),
             ) {
-                CompactKeycap("键盘", enabled, onShowKeyboard)
+                CompactKeycap(palette, "键盘", enabled, onShowKeyboard)
+                Surface(
+                    modifier = Modifier.height(38.dp).clickable(enabled = enabled) {
+                        haptic.performHapticFeedback(HapticFeedbackType.TextHandleMove)
+                        onPaste()
+                    },
+                    shape = Square,
+                    color = palette.keycap,
+                    border = BorderStroke(1.dp, palette.border),
+                ) {
+                    Row(
+                        Modifier.padding(horizontal = 9.dp),
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(4.dp),
+                    ) {
+                        Icon(
+                            Icons.Outlined.ContentPaste,
+                            contentDescription = stringResource(R.string.terminal_paste),
+                            tint = if (enabled) palette.foreground else palette.muted,
+                            modifier = Modifier.size(15.dp),
+                        )
+                        Text(
+                            stringResource(R.string.terminal_paste),
+                            color = if (enabled) palette.foreground else palette.muted,
+                            fontFamily = MonoFamily,
+                            fontSize = 11.sp,
+                            fontWeight = FontWeight.Medium,
+                        )
+                    }
+                }
                 Text(
-                    stringResource(R.string.terminal_live_input_hint),
+                    when {
+                        ctrlState == ModifierKeyState.LOCKED || altState == ModifierKeyState.LOCKED -> "修饰键已锁定 · 再点解除"
+                        ctrlState == ModifierKeyState.ONE_SHOT || altState == ModifierKeyState.ONE_SHOT -> "修饰键生效中（再点锁定）"
+                        else -> stringResource(R.string.terminal_live_input_hint)
+                    },
                     modifier = Modifier.weight(1f),
-                    style = MaterialTheme.typography.labelMedium,
-                    color = TerminalMuted,
+                    style = MaterialTheme.typography.labelSmall,
+                    color = palette.muted,
                     maxLines = 1,
                     overflow = TextOverflow.Ellipsis,
                 )
                 Box(
                     Modifier
-                        .size(width = 44.dp, height = 38.dp)
-                        .background(TerminalAccent, Square)
-                        .border(BorderStroke(1.dp, TerminalAccent), Square)
+                        .size(width = 48.dp, height = 38.dp)
+                        .background(palette.accent, Square)
+                        .border(BorderStroke(1.dp, palette.accent), Square)
                         .clickable(enabled = enabled) {
                             haptic.performHapticFeedback(HapticFeedbackType.TextHandleMove)
                             onSendRaw("\r")
                         },
                     contentAlignment = Alignment.Center,
                 ) {
-                    Icon(Icons.AutoMirrored.Outlined.KeyboardReturn, "回车", tint = MuxOnAccent, modifier = Modifier.size(18.dp))
+                    Icon(
+                        Icons.AutoMirrored.Outlined.KeyboardReturn,
+                        "回车",
+                        tint = palette.onAccent,
+                        modifier = Modifier.size(18.dp),
+                    )
                 }
                 Box(
                     Modifier
-                        .size(width = 38.dp, height = 38.dp)
-                        .background(TerminalKeycap, Square)
-                        .border(BorderStroke(1.dp, TerminalBorder), Square)
-                        .clickable {
-                            onHideDock()
-                        },
+                        .size(width = 40.dp, height = 38.dp)
+                        .background(palette.keycap, Square)
+                        .border(BorderStroke(1.dp, palette.border), Square)
+                        .clickable(onClick = onHideDock),
                     contentAlignment = Alignment.Center,
                 ) {
-                    Icon(Icons.Outlined.KeyboardHide, stringResource(R.string.terminal_hide_keyboard), tint = TerminalForeground, modifier = Modifier.size(18.dp))
+                    Icon(
+                        Icons.Outlined.KeyboardHide,
+                        stringResource(R.string.terminal_hide_keyboard),
+                        tint = palette.foreground,
+                        modifier = Modifier.size(18.dp),
+                    )
                 }
             }
         }
@@ -581,20 +793,21 @@ private fun TerminalCommandDock(
 
 @Composable
 private fun CompactKeycap(
+    palette: TerminalPalette,
     label: String,
     enabled: Boolean,
     onClick: () -> Unit,
 ) {
     Surface(
-        modifier = Modifier.height(34.dp).clickable(enabled = enabled, onClick = onClick),
+        modifier = Modifier.height(38.dp).clickable(enabled = enabled, onClick = onClick),
         shape = Square,
-        color = TerminalKeycap,
-        border = BorderStroke(1.dp, TerminalBorder),
+        color = palette.keycap,
+        border = BorderStroke(1.dp, palette.border),
     ) {
         Box(Modifier.padding(horizontal = 10.dp), contentAlignment = Alignment.Center) {
             Text(
                 label,
-                color = if (enabled) TerminalForeground else TerminalMuted,
+                color = if (enabled) palette.foreground else palette.muted,
                 fontFamily = MonoFamily,
                 fontSize = 11.sp,
                 fontWeight = FontWeight.Medium,
@@ -605,34 +818,38 @@ private fun CompactKeycap(
 
 @Composable
 private fun RowScope.TacticalKeycap(
+    palette: TerminalPalette,
     label: String,
     weight: Float,
     active: Boolean = false,
+    locked: Boolean = false,
     enabled: Boolean,
     isDanger: Boolean = false,
     onClick: () -> Unit,
 ) {
     val bg = when {
-        active -> TerminalAccent
-        isDanger -> MuxErrorBg
-        else -> TerminalKeycap
+        locked -> palette.accent
+        active -> palette.accent.copy(alpha = 0.16f)
+        isDanger -> palette.dangerBg
+        else -> palette.keycap
     }
     val border = when {
-        active -> TerminalAccent
-        isDanger -> MuxErrorLine
-        else -> TerminalBorder
+        active -> palette.accent
+        isDanger -> palette.dangerBorder
+        else -> palette.border
     }
     val fg = when {
-        active -> MuxOnAccent
-        isDanger -> MuxErrorFg
-        !enabled -> TerminalMuted
-        else -> TerminalForeground
+        locked -> palette.onAccent
+        active -> palette.accent
+        isDanger -> palette.dangerFg
+        !enabled -> palette.muted
+        else -> palette.foreground
     }
 
     Surface(
         modifier = Modifier
             .weight(weight)
-            .height(38.dp)
+            .height(40.dp)
             .clickable(enabled = enabled, onClick = onClick),
         shape = Square,
         color = bg,
@@ -654,7 +871,8 @@ private fun RowScope.TacticalKeycap(
 
 @Composable
 private fun RowScope.TacticalIconKey(
-    icon: androidx.compose.ui.graphics.vector.ImageVector,
+    palette: TerminalPalette,
+    icon: ImageVector,
     description: String,
     weight: Float,
     enabled: Boolean,
@@ -663,17 +881,17 @@ private fun RowScope.TacticalIconKey(
     Surface(
         modifier = Modifier
             .weight(weight)
-            .height(38.dp)
+            .height(40.dp)
             .clickable(enabled = enabled, onClick = onClick),
         shape = Square,
-        color = TerminalKeycap,
-        border = BorderStroke(1.dp, TerminalBorder),
+        color = palette.keycap,
+        border = BorderStroke(1.dp, palette.border),
     ) {
         Box(contentAlignment = Alignment.Center) {
             Icon(
                 icon,
                 description,
-                tint = if (enabled) TerminalForeground else TerminalMuted,
+                tint = if (enabled) palette.foreground else palette.muted,
                 modifier = Modifier.size(18.dp),
             )
         }
@@ -687,12 +905,14 @@ internal fun terminalCellAt(position: Offset, cellWidth: Float, cellHeight: Floa
 internal fun applyTerminalModifiers(value: String, ctrl: Boolean, alt: Boolean): String {
     val controlled = if (!ctrl) value else buildString {
         value.forEach { ch ->
-            append(when {
-                ch == ' ' -> '\u0000'
-                ch == '?' -> '\u007f'
-                ch.code in 64..127 -> (ch.code and 31).toChar()
-                else -> ch
-            })
+            append(
+                when {
+                    ch == ' ' -> '\u0000'
+                    ch == '?' -> '\u007f'
+                    ch.code in 64..127 -> (ch.code and 31).toChar()
+                    else -> ch
+                },
+            )
         }
     }
     return if (alt && controlled.isNotEmpty()) "\u001b$controlled" else controlled

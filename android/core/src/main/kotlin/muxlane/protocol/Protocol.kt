@@ -6,7 +6,9 @@ import kotlinx.serialization.json.Json
 import kotlinx.serialization.json.JsonElement
 import kotlinx.serialization.json.JsonNull
 import kotlinx.serialization.json.encodeToJsonElement
+import java.io.ByteArrayInputStream
 import java.util.Base64
+import java.util.zip.GZIPInputStream
 
 object Methods {
     const val STATE_LIST = "state.list"
@@ -18,7 +20,10 @@ object Methods {
     const val EVENTS_SUBSCRIBE = "events.subscribe"
     const val AGENT_SPAWN = "agent.spawn"
     const val AGENT_DELETE = "agent.delete"
+    const val AGENT_RENAME = "agent.rename"
     const val AGENT_MARK_SEEN = "agent.mark_seen"
+    const val PROJECT_ADD = "project.add"
+    const val PROJECT_DELETE = "project.delete"
     const val PAIR_BEGIN = "pair.begin"
     const val E2EE_UPGRADE = "e2ee.upgrade"
     const val PRESET_LIST = "preset.list"
@@ -53,6 +58,10 @@ object Events {
 }
 
 object Features {
+    const val PROJECT_ADD = "project.add"
+    const val PROJECT_CREATE = "project.create_missing"
+    const val AGENT_RENAME = "agent.rename"
+    const val TERM_REPLAY_CHUNKS = "term.replay_chunks"
     const val CHAT_TIMELINE = "chat.timeline"
     const val CHAT_SEND = "chat.send"
     const val CHAT_APPROVAL = "chat.approval"
@@ -198,6 +207,8 @@ data class AgentPreset(
 data class TermSubscribeParams(
     val agent: String,
     @SerialName("accept_replay_chunks") val acceptReplayChunks: Boolean = true,
+    @SerialName("accept_replay_gzip") val acceptReplayGzip: Boolean = false,
+    @SerialName("accept_data_gzip") val acceptDataGzip: Boolean = false,
 )
 
 @Serializable
@@ -260,6 +271,24 @@ data class AgentSpawnParams(
 )
 
 @Serializable
+data class AgentRenameParams(
+    val agent: String,
+    val title: String,
+)
+
+@Serializable
+data class ProjectAddParams(
+    val path: String,
+    val name: String? = null,
+    @SerialName("create_if_missing") val createIfMissing: Boolean = false,
+)
+
+@Serializable
+data class ProjectDeleteParams(
+    val project: String,
+)
+
+@Serializable
 data class WorktreeListParams(
     val project: String,
 )
@@ -307,6 +336,15 @@ sealed class IncomingFrame {
 fun b64Encode(bytes: ByteArray): String = Base64.getEncoder().encodeToString(bytes)
 
 fun b64Decode(value: String): ByteArray = if (value.isEmpty()) ByteArray(0) else Base64.getDecoder().decode(value)
+
+fun gzipDecode(bytes: ByteArray): ByteArray {
+    if (bytes.size >= 2 && bytes[0] == 0x1F.toByte() && bytes[1] == 0x8B.toByte()) {
+        return runCatching {
+            GZIPInputStream(ByteArrayInputStream(bytes)).use { it.readBytes() }
+        }.getOrElse { bytes }
+    }
+    return bytes
+}
 
 fun <T> encodeParams(serializer: kotlinx.serialization.SerializationStrategy<T>, value: T): JsonElement =
     muxlaneJson.encodeToJsonElement(serializer, value)

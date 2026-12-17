@@ -93,6 +93,16 @@ class VirtualTerminal(
 
     fun visibleLine(row: Int): String = grid[row].joinToString("") { it.ch }.trimEnd()
 
+    fun visibleScreenText(scrollRows: Int = 0): String =
+        viewport(scrollRows)
+            .map { row ->
+                row.filterNot { it.isContinuation }
+                    .joinToString("") { it.ch }
+                    .trimEnd()
+            }
+            .dropLastWhile { it.isEmpty() }
+            .joinToString("\n")
+
     fun resize(newCols: Int, newRows: Int) {
         val safeCols = newCols.coerceAtLeast(1)
         val safeRows = newRows.coerceAtLeast(1)

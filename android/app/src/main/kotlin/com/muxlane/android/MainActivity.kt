@@ -1,28 +1,43 @@
 package com.muxlane.android
 
+import android.graphics.Color
+import android.os.Build
 import android.os.Bundle
 import androidx.activity.ComponentActivity
 import androidx.activity.SystemBarStyle
 import androidx.activity.compose.setContent
 import androidx.activity.enableEdgeToEdge
 import androidx.activity.viewModels
+import androidx.compose.runtime.SideEffect
+import androidx.compose.runtime.collectAsState
+import androidx.compose.runtime.getValue
 
 class MainActivity : ComponentActivity() {
     private val model by viewModels<MuxlaneViewModel>()
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
-        enableEdgeToEdge(
-            statusBarStyle = SystemBarStyle.light(0xFFFFFFFF.toInt(), 0xFFFFFFFF.toInt()),
-            navigationBarStyle = SystemBarStyle.light(0xFFFFFFFF.toInt(), 0xFFFFFFFF.toInt()),
-        )
-        if (android.os.Build.VERSION.SDK_INT >= 29) {
+        enableEdgeToEdge()
+        if (Build.VERSION.SDK_INT >= 29) {
             window.isNavigationBarContrastEnforced = false
         }
         if (savedInstanceState == null) handlePairLink(intent)
         handleNotification(intent)
         setContent {
-            MuxlaneTheme {
+            val state by model.state.collectAsState()
+            val isDark = resolveDarkTheme(state.themeMode)
+            SideEffect {
+                val barStyle = if (isDark) {
+                    SystemBarStyle.dark(Color.TRANSPARENT)
+                } else {
+                    SystemBarStyle.light(Color.TRANSPARENT, Color.TRANSPARENT)
+                }
+                enableEdgeToEdge(statusBarStyle = barStyle, navigationBarStyle = barStyle)
+            }
+            MuxlaneTheme(
+                themeMode = state.themeMode,
+                terminalThemeMode = state.terminalThemeMode,
+            ) {
                 MuxlaneRoot(model)
             }
         }

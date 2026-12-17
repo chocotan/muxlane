@@ -1,6 +1,11 @@
 package com.muxlane.android
 
 import androidx.compose.ui.geometry.Offset
+import com.muxlane.android.ui.terminal.ModifierKeyState
+import com.muxlane.android.ui.terminal.applyTerminalModifiers
+import com.muxlane.android.ui.terminal.consumeOneShotModifier
+import com.muxlane.android.ui.terminal.cycleModifierState
+import com.muxlane.android.ui.terminal.terminalCellAt
 import kotlin.test.Test
 import kotlin.test.assertEquals
 import kotlin.test.assertNull
@@ -37,6 +42,17 @@ class TerminalInputTest {
     }
 
     @Test
+    fun stickyModifierStateCyclesAndConsumesOneShotOnly() {
+        assertEquals(ModifierKeyState.ONE_SHOT, cycleModifierState(ModifierKeyState.OFF))
+        assertEquals(ModifierKeyState.LOCKED, cycleModifierState(ModifierKeyState.ONE_SHOT))
+        assertEquals(ModifierKeyState.OFF, cycleModifierState(ModifierKeyState.LOCKED))
+
+        assertEquals(ModifierKeyState.OFF, consumeOneShotModifier(ModifierKeyState.OFF))
+        assertEquals(ModifierKeyState.OFF, consumeOneShotModifier(ModifierKeyState.ONE_SHOT))
+        assertEquals(ModifierKeyState.LOCKED, consumeOneShotModifier(ModifierKeyState.LOCKED))
+    }
+
+    @Test
     fun targetsTheTouchedCliBodyWhenTheTextCursorIsInTheFooter() {
         val terminal = muxlane.term.VirtualTerminal(40, 12)
         terminal.write("\u001b[12;8Hinput> ".toByteArray())
@@ -59,5 +75,12 @@ class TerminalInputTest {
     fun encodesTmuxWheelReports() {
         assertEquals(listOf(0x1B, 0x5B, 0x4D, 0x60, 0x28, 0x29), tmuxWheelReport(true, 7, 8).map { it.toInt() and 0xFF })
         assertEquals(listOf(0x1B, 0x5B, 0x4D, 0x61, 0x21, 0x21), tmuxWheelReport(false, -1, -1).map { it.toInt() and 0xFF })
+    }
+
+    @Test
+    fun visibleScreenTextExtractsTrimmedViewportLines() {
+        val terminal = muxlane.term.VirtualTerminal(20, 4)
+        terminal.write("hello world\r\nsecond line".toByteArray())
+        assertEquals("hello world\nsecond line", terminal.visibleScreenText())
     }
 }

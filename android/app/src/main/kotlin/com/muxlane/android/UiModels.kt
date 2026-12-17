@@ -1,7 +1,6 @@
 package com.muxlane.android
 
 import androidx.annotation.StringRes
-import androidx.compose.ui.graphics.Color
 import muxlane.chat.ChatSessionSummary
 import muxlane.chat.PendingApproval
 import muxlane.chat.SessionDriverMode
@@ -11,12 +10,47 @@ import muxlane.protocol.AgentStatus
 import muxlane.protocol.AgentType
 import muxlane.protocol.Project
 import muxlane.protocol.Snapshot
+import muxlane.protocol.WorktreeListResult
 
-enum class HubTab {
-    FEED,
-    WORKSPACES,
-    AGENTS,
-    BOTS,
+enum class AppThemeMode(val storageKey: String) {
+    SYSTEM("system"),
+    LIGHT("light"),
+    DARK("dark"),
+    ;
+
+    companion object {
+        fun fromKey(raw: String?): AppThemeMode =
+            entries.firstOrNull { it.storageKey == raw } ?: SYSTEM
+    }
+}
+
+enum class TerminalThemeMode(val storageKey: String) {
+    MATCH_APP("match_app"),
+    LIGHT("light"),
+    DARK("dark"),
+    ;
+
+    companion object {
+        fun fromKey(raw: String?): TerminalThemeMode =
+            entries.firstOrNull { it.storageKey == raw } ?: MATCH_APP
+    }
+}
+
+enum class WorkspaceBrowseMode(val storageKey: String) {
+    TREE("tree"),
+    FLAT("flat"),
+    ;
+
+    companion object {
+        fun fromKey(raw: String?): WorkspaceBrowseMode =
+            entries.firstOrNull { it.storageKey == raw } ?: TREE
+    }
+}
+
+enum class SessionFilterMode {
+    ALL,
+    NEEDS_YOU,
+    WORKING,
 }
 
 enum class AgentGroupBy {
@@ -36,11 +70,24 @@ enum class TabPriorityGroup {
     OTHER,
 }
 
+enum class ToastLevel {
+    INFO,
+    SUCCESS,
+    ERROR,
+}
+
+data class ToastMessage(
+    val id: Long,
+    val text: String,
+    val level: ToastLevel = ToastLevel.INFO,
+)
+
 data class SessionTabSummary(
     val agentId: String,
     val title: String,
     val projectId: String,
     val projectName: String,
+    val worktree: String?,
     val agentType: AgentType,
     val status: AgentStatus,
     val isChatCapable: Boolean,
@@ -85,14 +132,58 @@ data class QuickCommandItem(
     val forTerminal: Boolean,
 )
 
+enum class WorktreeHintTone {
+    NEUTRAL,
+    REUSE,
+    CREATE,
+    WARNING,
+}
+
+data class WorktreePreviewHint(
+    val text: String,
+    val tone: WorktreeHintTone,
+)
+
 internal fun defaultQuickCommands(): List<QuickCommandItem> = listOf(
     QuickCommandItem("status", "Git Status", "git status -sb\r", forChat = false, forTerminal = true),
     QuickCommandItem("diff", "Git Diff", "git diff --stat\r", forChat = false, forTerminal = true),
-    QuickCommandItem("test", "运行测试", "cargo test --workspace\r", forChat = false, forTerminal = true),
+    QuickCommandItem("log", "最近提交", "git log -n 8 --oneline\r", forChat = false, forTerminal = true),
+    QuickCommandItem("worktrees", "查看 Worktree", "git worktree list\r", forChat = false, forTerminal = true),
     QuickCommandItem("compact", "压缩上下文", "/compact", forChat = true, forTerminal = false),
     QuickCommandItem("clear", "清空对话", "/clear", forChat = true, forTerminal = false),
     QuickCommandItem("plan", "列出执行计划", "请先输出下一步最小验证计划，确认后再修改文件。", forChat = true, forTerminal = false),
+    QuickCommandItem("review", "自查当前改动", "请检查当前工作区改动，指出潜在 bug、边界条件和遗漏测试。", forChat = true, forTerminal = false),
 )
+
+internal fun describeWorktreePreview(
+    rawInput: String,
+    worktreeResult: WorktreeListResult?,
+): WorktreePreviewHint {
+    val trimmed = rawInput.trim()
+    if (worktreeResult != null && !worktreeResult.isGitRepo) {
+        return if (trimmed.isEmpty()) {
+            WorktreePreviewHint("当前目录非 Git 仓库，将直接使用项目目录", WorktreeHintTone.NEUTRAL)
+        } else {
+            WorktreePreviewHint("当前目录非 Git 仓库，填写 worktree 可能会创建失败", WorktreeHintTone.WARNING)
+        }
+    }
+    if (trimmed.isEmpty()) {
+        val mainBranch = worktreeResult?.worktrees?.firstOrNull { it.isMain }?.branch
+        val label = if (!mainBranch.isNullOrBlank()) "将使用主工作目录 ($mainBranch)" else "留空将使用项目主目录"
+        return WorktreePreviewHint(label, WorktreeHintTone.NEUTRAL)
+    }
+    val existing = worktreeResult?.worktrees?.firstOrNull { wt ->
+        wt.branch == trimmed || wt.name == trimmed || wt.path == trimmed
+    }
+    if (existing != null) {
+        return WorktreePreviewHint("将复用现有 worktree：${existing.name}", WorktreeHintTone.REUSE)
+    }
+    val looksLikePath = trimmed.startsWith("/") || trimmed.startsWith("~/") || trimmed.startsWith("./") || trimmed.startsWith("../")
+    if (looksLikePath) {
+        return WorktreePreviewHint("将直接使用指定目录：$trimmed", WorktreeHintTone.REUSE)
+    }
+    return WorktreePreviewHint("将在 .muxlane-worktrees/$trimmed 自动创建并切换", WorktreeHintTone.CREATE)
+}
 
 internal fun appendOrFocusTab(openTabs: List<String>, agentId: String): List<String> {
     if (agentId in openTabs) return openTabs
@@ -162,6 +253,7 @@ internal fun buildSessionTabSummaries(
             title = agent.title,
             projectId = agent.project,
             projectName = project?.displayName() ?: agent.project,
+            worktree = agent.worktree,
             agentType = agent.agentType,
             status = agent.status,
             isChatCapable = chatOnly,
@@ -186,6 +278,7 @@ internal fun buildAgentListProjection(
     groupBy: AgentGroupBy,
     query: String,
     needsYouOnly: Boolean,
+    filterMode: SessionFilterMode = if (needsYouOnly) SessionFilterMode.NEEDS_YOU else SessionFilterMode.ALL,
 ): AgentListProjection {
     val projectsById = snapshot?.projects?.associateBy { it.id }.orEmpty()
     val needle = query.trim().lowercase()
@@ -216,13 +309,17 @@ internal fun buildAgentListProjection(
     val workingTotal = allRows.count { !it.needsYou && (it.agent.status == AgentStatus.WORKING || it.isStreaming) }
 
     val filtered = allRows.filter { row ->
-        val matchesNeeds = !needsYouOnly || row.needsYou || !row.agent.seen
+        val matchesFilter = when (filterMode) {
+            SessionFilterMode.ALL -> true
+            SessionFilterMode.NEEDS_YOU -> row.needsYou || !row.agent.seen
+            SessionFilterMode.WORKING -> row.agent.status == AgentStatus.WORKING || row.isStreaming
+        }
         val matchesQuery = needle.isEmpty() ||
             row.agent.title.lowercase().contains(needle) ||
             row.projectName.lowercase().contains(needle) ||
             row.driverLabel.lowercase().contains(needle) ||
             (row.agent.worktree?.lowercase()?.contains(needle) == true)
-        matchesNeeds && matchesQuery
+        matchesFilter && matchesQuery
     }.sortedWith(
         compareBy<AgentListRowModel>(
             { if (it.needsYou) 0 else 1 },
@@ -231,7 +328,7 @@ internal fun buildAgentListProjection(
         ),
     )
 
-    if (groupBy == AgentGroupBy.STATUS && !needsYouOnly && needle.isEmpty()) {
+    if (groupBy == AgentGroupBy.STATUS && filterMode == SessionFilterMode.ALL && needle.isEmpty()) {
         val activeNeedYou = filtered.filter { it.needsYou }
         val activeWorking = filtered.filter { !it.needsYou && (it.agent.status == AgentStatus.WORKING || it.isStreaming) }
         val activeDone = filtered.filter { !it.needsYou && it.agent.status == AgentStatus.DONE && !it.isStreaming }
@@ -289,6 +386,8 @@ internal fun filterProjectsAndAgents(
     query: String,
     needsYouOnly: Boolean,
     approvals: List<PendingApproval>,
+    filterMode: SessionFilterMode = if (needsYouOnly) SessionFilterMode.NEEDS_YOU else SessionFilterMode.ALL,
+    chatSessions: Map<String, ChatSessionSummary> = emptyMap(),
 ): Pair<List<Project>, Map<String, List<AgentInstance>>> {
     val needle = query.trim().lowercase()
     val grouped = agents.groupBy { it.project }
@@ -303,19 +402,25 @@ internal fun filterProjectsAndAgents(
         val candidates = grouped[project.id].orEmpty()
         val matchingAgents = candidates.filter { agent ->
             val hasApproval = approvals.any { it.agent == agent.id }
-            val matchesNeeds = !needsYouOnly ||
-                agent.status == AgentStatus.BLOCKED ||
-                agent.status == AgentStatus.FAILED ||
-                hasApproval ||
-                !agent.seen
+            val isStreaming = chatSessions[agent.id]?.meta?.isStreaming == true
+            val matchesFilter = when (filterMode) {
+                SessionFilterMode.ALL -> true
+                SessionFilterMode.NEEDS_YOU ->
+                    agent.status == AgentStatus.BLOCKED ||
+                        agent.status == AgentStatus.FAILED ||
+                        hasApproval ||
+                        !agent.seen
+                SessionFilterMode.WORKING ->
+                    agent.status == AgentStatus.WORKING || isStreaming
+            }
             val matchesText = projectMatches ||
                 agent.title.lowercase().contains(needle) ||
                 agent.agentType.name.lowercase().contains(needle) ||
                 (agent.worktree?.lowercase()?.contains(needle) == true)
-            matchesNeeds && matchesText
+            matchesFilter && matchesText
         }.sortedWith(compareBy({ statusPriority(it.status) }, { -it.statusSince }))
 
-        if (matchingAgents.isNotEmpty() || (!needsYouOnly && projectMatches)) {
+        if (matchingAgents.isNotEmpty() || (filterMode == SessionFilterMode.ALL && projectMatches)) {
             resultProjects.add(project)
             resultAgents[project.id] = matchingAgents
         }
@@ -398,10 +503,12 @@ internal fun statusPriority(status: AgentStatus): Int = when (status) {
     else -> 4
 }
 
-internal fun statusColor(status: AgentStatus): Color = when (status) {
-    AgentStatus.WORKING -> MuxCobalt
-    AgentStatus.BLOCKED -> MuxYellow
-    AgentStatus.DONE -> MuxGreen
-    AgentStatus.FAILED -> MuxRed
-    else -> MuxFg2
+internal fun isProjectCollapsedByDefault(
+    projectId: String,
+    sessionCount: Int,
+    overrides: Map<String, Boolean>,
+    searching: Boolean,
+): Boolean {
+    if (searching) return false
+    return overrides[projectId] ?: (sessionCount == 0)
 }

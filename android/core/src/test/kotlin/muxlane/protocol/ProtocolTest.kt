@@ -80,4 +80,51 @@ class ProtocolTest {
         )
         assertTrue(spawnJson.contains("\"worktree\":\"feat/wt\""))
     }
+
+    @Test
+    fun renameProjectAndGzipProtocolHelpersWork() {
+        val renameJson = encodeFrame(
+            Request(
+                10,
+                Methods.AGENT_RENAME,
+                encodeParams(AgentRenameParams.serializer(), AgentRenameParams("a1", "Auth refactor")),
+            ),
+        )
+        assertTrue(renameJson.contains("\"method\":\"agent.rename\""))
+        assertTrue(renameJson.contains("Auth refactor"))
+
+        val projectJson = encodeFrame(
+            Request(
+                11,
+                Methods.PROJECT_ADD,
+                encodeParams(
+                    ProjectAddParams.serializer(),
+                    ProjectAddParams(path = "~/work/demo", name = "demo", createIfMissing = true),
+                ),
+            ),
+        )
+        assertTrue(projectJson.contains("\"method\":\"project.add\""))
+        assertTrue(projectJson.contains("\"create_if_missing\":true"))
+
+        val subJson = encodeFrame(
+            Request(
+                12,
+                Methods.TERM_SUBSCRIBE,
+                encodeParams(
+                    TermSubscribeParams.serializer(),
+                    TermSubscribeParams("a1", acceptReplayChunks = true, acceptReplayGzip = true, acceptDataGzip = true),
+                ),
+            ),
+        )
+        assertTrue(subJson.contains("\"accept_replay_gzip\":true"))
+        assertTrue(subJson.contains("\"accept_data_gzip\":true"))
+
+        val plain = "hello terminal\r\n".toByteArray(Charsets.UTF_8)
+        assertTrue(gzipDecode(plain).contentEquals(plain))
+
+        val baos = java.io.ByteArrayOutputStream()
+        java.util.zip.GZIPOutputStream(baos).use { it.write(plain) }
+        val compressed = baos.toByteArray()
+        assertTrue(gzipDecode(compressed).contentEquals(plain))
+    }
 }

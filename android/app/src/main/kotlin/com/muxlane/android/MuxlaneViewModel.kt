@@ -2,6 +2,7 @@ package com.muxlane.android
 
 import android.app.Application
 import android.content.Intent
+import android.os.SystemClock
 import androidx.lifecycle.AndroidViewModel
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineScope
@@ -14,12 +15,14 @@ import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
+import kotlinx.serialization.builtins.ListSerializer
 import kotlinx.serialization.json.JsonNull
 import kotlinx.serialization.json.JsonObject
 import kotlinx.serialization.json.JsonPrimitive
 import muxlane.chat.ApprovalReply
 import muxlane.chat.ChatApproveParams
 import muxlane.chat.ChatApprovalNoticeEvent
+import muxlane.chat.ChatAttachment
 import muxlane.chat.ChatConfigureParams
 import muxlane.chat.ChatDeltaEvent
 import muxlane.chat.ChatDeltaOp
@@ -41,6 +44,7 @@ import muxlane.crypto.E2eeUpgradeParams
 import muxlane.crypto.E2eeUpgradeResult
 import muxlane.protocol.AgentInstance
 import muxlane.protocol.AgentPreset
+import muxlane.protocol.AgentRenameParams
 import muxlane.protocol.AgentSpawnParams
 import muxlane.protocol.AgentStatusEvent
 import muxlane.protocol.AgentType
@@ -57,6 +61,8 @@ import muxlane.protocol.Methods
 import muxlane.protocol.PairBeginParams
 import muxlane.protocol.PairBeginResult
 import muxlane.protocol.Project
+import muxlane.protocol.ProjectAddParams
+import muxlane.protocol.ProjectDeleteParams
 import muxlane.protocol.Snapshot
 import muxlane.protocol.TermDataEvent
 import muxlane.protocol.TermInputParams
@@ -69,9 +75,11 @@ import muxlane.protocol.WorktreeListResult
 import muxlane.protocol.b64Decode
 import muxlane.protocol.b64Encode
 import muxlane.protocol.encodeParams
+import muxlane.protocol.gzipDecode
 import muxlane.protocol.muxlaneJson
 import muxlane.session.Pairing
 import muxlane.term.VirtualTerminal
+import java.util.concurrent.atomic.AtomicLong
 import kotlin.math.min
 
 enum class SessionPaneMode { CHAT, TERMINAL }
@@ -81,9 +89,14 @@ data class UiState(
     val hostId: String = "",
     val connecting: Boolean = false,
     val connected: Boolean = false,
+    val refreshing: Boolean = false,
     val e2eeActive: Boolean = false,
     val usingLan: Boolean = false,
+    val serverVersion: String? = null,
+    val serverFeatures: Set<String> = emptySet(),
+    val lastLatencyMs: Long? = null,
     val error: String? = null,
+    val toast: ToastMessage? = null,
     val pairings: List<Pairing> = emptyList(),
     val pairing: Pairing? = null,
     val addingMachine: Boolean = false,
@@ -91,23 +104,36 @@ data class UiState(
     val selectedAgent: String? = null,
     val openTabs: List<String> = emptyList(),
     val sessionMode: SessionPaneMode = SessionPaneMode.TERMINAL,
-    val hubTab: HubTab = HubTab.FEED,
+    val browseMode: WorkspaceBrowseMode = WorkspaceBrowseMode.TREE,
     val workspaceQuery: String = "",
-    val agentGroupBy: AgentGroupBy = AgentGroupBy.STATUS,
+    val sessionFilter: SessionFilterMode = SessionFilterMode.ALL,
     val agentsNeedsYouOnly: Boolean = false,
     val projectCollapsedOverrides: Map<String, Boolean> = emptyMap(),
     val emptyProjectsExpanded: Boolean = false,
+    val themeMode: AppThemeMode = AppThemeMode.SYSTEM,
+    val terminalThemeMode: TerminalThemeMode = TerminalThemeMode.MATCH_APP,
     val terminalTextScale: Float = 1.0f,
     val chatTextScale: Float = 1.0f,
+    val notificationPromptDismissed: Boolean = false,
+    val quickCommands: List<QuickCommandItem> = defaultQuickCommands(),
+    val draftsByAgent: Map<String, String> = emptyMap(),
     val chatSessions: Map<String, ChatSessionSummary> = emptyMap(),
     val chatTimelines: Map<String, ChatTimelineSnapshot> = emptyMap(),
     val globalApprovals: List<PendingApproval> = emptyList(),
     val bots: List<BotDefinitionSummary> = emptyList(),
     val botRuns: List<BotRunRecord> = emptyList(),
     val presets: List<AgentPreset> = emptyList(),
+    val loadingPresets: Boolean = false,
     val worktrees: WorktreeListResult? = null,
     val spawnProject: String? = null,
+    val spawning: Boolean = false,
+    val spawnError: String? = null,
+    val showAddProject: Boolean = false,
+    val addingProject: Boolean = false,
+    val addProjectError: String? = null,
+    val renameAgentTarget: AgentInstance? = null,
     val confirmDelete: String? = null,
+    val confirmDeleteProject: Project? = null,
     val confirmRemoveHost: String? = null,
 )
 
@@ -117,8 +143,11 @@ class MuxlaneSession(private val app: Application) {
     private val store = PrefsStore(app)
     private val initialPairings = store.loadAll()
     private val initialPairing = store.activeHostId()?.let { id -> initialPairings.find { it.hostId == id } }
+    private val initialSettings = store.loadSettings()
     private val client = RelayClient()
     private val scope = CoroutineScope(SupervisorJob() + Dispatchers.Main.immediate)
+    private val toastSeq = AtomicLong(1)
+
     val terminal = VirtualTerminal()
     private val _terminalRevision = MutableStateFlow(0L)
     val terminalRevision: StateFlow<Long> = _terminalRevision
@@ -127,9 +156,18 @@ class MuxlaneSession(private val app: Application) {
             relayUrl = initialPairing?.relayUrl.orEmpty(),
             pairings = initialPairings,
             pairing = initialPairing,
+            browseMode = initialSettings.browseMode,
+            emptyProjectsExpanded = initialSettings.emptyProjectsExpanded,
+            themeMode = initialSettings.themeMode,
+            terminalThemeMode = initialSettings.terminalThemeMode,
+            chatTextScale = initialSettings.chatTextScale,
+            terminalTextScale = initialSettings.terminalTextScale,
+            notificationPromptDismissed = initialSettings.notificationPromptDismissed,
+            quickCommands = initialSettings.quickCommands,
         ),
     )
     val state: StateFlow<UiState> = _state
+
     private var connectionJob: Job? = null
     private var termSub: String? = null
     private var chatSub: String? = null
@@ -157,7 +195,7 @@ class MuxlaneSession(private val app: Application) {
                         Events.TERM_DATA -> {
                             val data = muxlaneJson.decodeFromJsonElement(TermDataEvent.serializer(), event.params)
                             if (data.agent == _state.value.selectedAgent) {
-                                terminal.write(b64Decode(data.dataB64))
+                                terminal.write(gzipDecode(b64Decode(data.dataB64)))
                                 redrawTerminal()
                             }
                         }
@@ -165,22 +203,23 @@ class MuxlaneSession(private val app: Application) {
                             val data = muxlaneJson.decodeFromJsonElement(TermResyncEvent.serializer(), event.params)
                             if (data.agent == _state.value.selectedAgent) {
                                 terminal.reset()
-                                terminal.write(b64Decode(data.replayB64))
+                                terminal.write(gzipDecode(b64Decode(data.replayB64)))
                                 redrawTerminal()
                             }
                         }
                         Events.TERM_REPLAY_CHUNK -> {
                             val data = muxlaneJson.decodeFromJsonElement(TermReplayChunkEvent.serializer(), event.params)
                             if (data.agent == _state.value.selectedAgent && data.subId == termSub) {
+                                val bytes = gzipDecode(b64Decode(data.dataB64))
                                 if (replayId != data.replayId) {
                                     if (data.chunkIndex != 0) return@collect
                                     replayId = data.replayId
                                     nextChunk = 1
                                     terminal.reset()
-                                    terminal.write(b64Decode(data.dataB64))
+                                    terminal.write(bytes)
                                 } else if (data.chunkIndex == nextChunk) {
                                     nextChunk += 1
-                                    terminal.write(b64Decode(data.dataB64))
+                                    terminal.write(bytes)
                                 }
                                 redrawTerminal()
                             }
@@ -221,6 +260,37 @@ class MuxlaneSession(private val app: Application) {
         }
     }
 
+    fun refreshAll() {
+        if (!_state.value.connected) {
+            retryNow()
+            return
+        }
+        scope.launch {
+            _state.value = _state.value.copy(refreshing = true, error = null)
+            val started = SystemClock.elapsedRealtime()
+            runCatching {
+                refreshSnapshot()
+                refreshChatList()
+                refreshBots()
+                val latency = (SystemClock.elapsedRealtime() - started).coerceAtLeast(1L)
+                _state.value = _state.value.copy(lastLatencyMs = latency)
+            }.onFailure(::setError)
+            _state.value = _state.value.copy(refreshing = false)
+        }
+    }
+
+    fun showToast(text: String, level: ToastLevel = ToastLevel.INFO) {
+        _state.value = _state.value.copy(toast = ToastMessage(toastSeq.getAndIncrement(), text, level))
+    }
+
+    fun dismissToast() {
+        _state.value = _state.value.copy(toast = null)
+    }
+
+    fun dismissError() {
+        _state.value = _state.value.copy(error = null)
+    }
+
     fun beginAddMachine(relayUrl: String = "", hostId: String = "") {
         scope.launch {
             if (_state.value.pairing != null) stopConnection()
@@ -238,6 +308,9 @@ class MuxlaneSession(private val app: Application) {
                 globalApprovals = emptyList(),
                 e2eeActive = false,
                 usingLan = false,
+                serverVersion = null,
+                serverFeatures = emptySet(),
+                lastLatencyMs = null,
                 error = null,
             )
             app.stopService(Intent(app, RelayService::class.java))
@@ -245,7 +318,11 @@ class MuxlaneSession(private val app: Application) {
     }
 
     fun cancelAddMachine() {
-        _state.value = _state.value.copy(addingMachine = false, relayUrl = "", hostId = "", error = null)
+        val fallback = _state.value.pairings.firstOrNull()
+        _state.value = _state.value.copy(addingMachine = false, relayUrl = fallback?.relayUrl.orEmpty(), hostId = "", error = null)
+        if (fallback != null && _state.value.pairing == null) {
+            selectMachine(fallback.hostId)
+        }
     }
 
     fun selectMachine(hostId: String) {
@@ -263,6 +340,9 @@ class MuxlaneSession(private val app: Application) {
                 chatSessions = emptyMap(),
                 chatTimelines = emptyMap(),
                 globalApprovals = emptyList(),
+                serverVersion = null,
+                serverFeatures = emptySet(),
+                lastLatencyMs = null,
                 error = null,
             )
             start()
@@ -334,9 +414,13 @@ class MuxlaneSession(private val app: Application) {
             }
             store.remove(hostId)
             val pairings = store.loadAll()
+            val nextActive = if (removingActive) pairings.firstOrNull() else _state.value.pairing
+            if (removingActive && nextActive != null) {
+                store.setActiveHost(nextActive.hostId)
+            }
             _state.value = _state.value.copy(
                 pairings = pairings,
-                pairing = if (removingActive) null else _state.value.pairing,
+                pairing = nextActive,
                 snapshot = if (removingActive) null else _state.value.snapshot,
                 selectedAgent = if (removingActive) null else _state.value.selectedAgent,
                 openTabs = if (removingActive) emptyList() else _state.value.openTabs,
@@ -346,7 +430,10 @@ class MuxlaneSession(private val app: Application) {
                 confirmRemoveHost = null,
                 error = null,
             )
-            if (removingActive) app.stopService(Intent(app, RelayService::class.java))
+            showToast("已移除主机配对", ToastLevel.INFO)
+            if (removingActive) {
+                if (nextActive != null) start() else app.stopService(Intent(app, RelayService::class.java))
+            }
         }
     }
 
@@ -385,7 +472,7 @@ class MuxlaneSession(private val app: Application) {
                 return
             }
         if (hostId.isEmpty()) {
-            _state.value = _state.value.copy(error = "缺少机器 ID")
+            _state.value = _state.value.copy(error = "请填写机器 ID")
             return
         }
         scope.launch {
@@ -421,6 +508,7 @@ class MuxlaneSession(private val app: Application) {
                     connected = false,
                     error = null,
                 )
+                showToast("已配对主机 ${pairing.machineName}", ToastLevel.SUCCESS)
                 start()
             }.onFailure {
                 client.close()
@@ -428,7 +516,7 @@ class MuxlaneSession(private val app: Application) {
                     connecting = false,
                     connected = false,
                     error = when {
-                        message(it) == "尚未连接" -> "中继未连接"
+                        message(it) == "尚未连接" -> "中继未连接，请检查网络或地址"
                         else -> message(it)
                     },
                 )
@@ -502,20 +590,29 @@ class MuxlaneSession(private val app: Application) {
         }
     }
 
-    fun setHubTab(tab: HubTab) {
-        _state.value = _state.value.copy(hubTab = tab)
+    fun setBrowseMode(mode: WorkspaceBrowseMode) {
+        store.setBrowseMode(mode)
+        _state.value = _state.value.copy(browseMode = mode)
     }
 
     fun setWorkspaceQuery(query: String) {
         _state.value = _state.value.copy(workspaceQuery = query)
     }
 
-    fun setAgentGroupBy(groupBy: AgentGroupBy) {
-        _state.value = _state.value.copy(agentGroupBy = groupBy)
+    fun setSessionFilter(filter: SessionFilterMode) {
+        _state.value = _state.value.copy(
+            sessionFilter = filter,
+            agentsNeedsYouOnly = filter == SessionFilterMode.NEEDS_YOU,
+        )
     }
 
     fun toggleAgentsNeedsYouOnly() {
-        _state.value = _state.value.copy(agentsNeedsYouOnly = !_state.value.agentsNeedsYouOnly)
+        val next = if (_state.value.sessionFilter == SessionFilterMode.NEEDS_YOU) {
+            SessionFilterMode.ALL
+        } else {
+            SessionFilterMode.NEEDS_YOU
+        }
+        setSessionFilter(next)
     }
 
     fun toggleProjectCollapsed(projectId: String, currentlyCollapsed: Boolean) {
@@ -525,15 +622,80 @@ class MuxlaneSession(private val app: Application) {
     }
 
     fun toggleEmptyProjectsExpanded() {
-        _state.value = _state.value.copy(emptyProjectsExpanded = !_state.value.emptyProjectsExpanded)
+        val next = !_state.value.emptyProjectsExpanded
+        store.setEmptyProjectsExpanded(next)
+        _state.value = _state.value.copy(emptyProjectsExpanded = next)
+    }
+
+    fun setThemeMode(mode: AppThemeMode) {
+        store.setThemeMode(mode)
+        _state.value = _state.value.copy(themeMode = mode)
+    }
+
+    fun setTerminalThemeMode(mode: TerminalThemeMode) {
+        store.setTerminalThemeMode(mode)
+        _state.value = _state.value.copy(terminalThemeMode = mode)
     }
 
     fun setTerminalTextScale(scale: Float) {
-        _state.value = _state.value.copy(terminalTextScale = scale.coerceIn(0.7f, 1.65f))
+        val clamped = scale.coerceIn(0.7f, 1.65f)
+        store.setTerminalTextScale(clamped)
+        _state.value = _state.value.copy(terminalTextScale = clamped)
     }
 
     fun setChatTextScale(scale: Float) {
-        _state.value = _state.value.copy(chatTextScale = scale.coerceIn(0.85f, 1.4f))
+        val clamped = scale.coerceIn(0.85f, 1.4f)
+        store.setChatTextScale(clamped)
+        _state.value = _state.value.copy(chatTextScale = clamped)
+    }
+
+    fun dismissNotificationPrompt() {
+        store.setNotificationPromptDismissed(true)
+        _state.value = _state.value.copy(notificationPromptDismissed = true)
+    }
+
+    fun addQuickCommand(label: String, command: String, forChat: Boolean, forTerminal: Boolean) {
+        val cleanLabel = label.trim()
+        val cleanCmd = command.trim()
+        if (cleanLabel.isEmpty() || cleanCmd.isEmpty()) return
+        val normalizedCmd = if (forTerminal && !forChat && !cleanCmd.endsWith("\r") && !cleanCmd.endsWith("\n")) {
+            "$cleanCmd\r"
+        } else {
+            cleanCmd
+        }
+        val item = QuickCommandItem(
+            id = "custom_${System.currentTimeMillis()}",
+            label = cleanLabel,
+            command = normalizedCmd,
+            forChat = forChat,
+            forTerminal = forTerminal,
+        )
+        val updated = _state.value.quickCommands + item
+        store.saveQuickCommands(updated)
+        _state.value = _state.value.copy(quickCommands = updated)
+        showToast("已添加快捷指令「$cleanLabel」", ToastLevel.SUCCESS)
+    }
+
+    fun removeQuickCommand(id: String) {
+        val updated = _state.value.quickCommands.filterNot { it.id == id }
+        store.saveQuickCommands(updated)
+        _state.value = _state.value.copy(quickCommands = updated)
+    }
+
+    fun resetQuickCommands() {
+        val defaults = defaultQuickCommands()
+        store.resetQuickCommands()
+        _state.value = _state.value.copy(quickCommands = defaults)
+        showToast("已恢复默认快捷指令", ToastLevel.INFO)
+    }
+
+    fun updateDraft(agentId: String, text: String) {
+        val next = if (text.isEmpty()) {
+            _state.value.draftsByAgent - agentId
+        } else {
+            _state.value.draftsByAgent + (agentId to text)
+        }
+        _state.value = _state.value.copy(draftsByAgent = next)
     }
 
     fun closeAgent() {
@@ -550,16 +712,21 @@ class MuxlaneSession(private val app: Application) {
         }
     }
 
-    fun sendChatPrompt(text: String, steer: Boolean = true) {
+    fun sendChatPrompt(
+        text: String,
+        attachments: List<ChatAttachment> = emptyList(),
+        steer: Boolean = true,
+    ) {
         val agent = _state.value.selectedAgent ?: return
         val trimmed = text.trim()
-        if (trimmed.isEmpty()) return
+        if (trimmed.isEmpty() && attachments.isEmpty()) return
         val streaming = _state.value.chatTimelines[agent]?.meta?.isStreaming == true
         val behavior = if (streaming) {
             if (steer) StreamingBehavior.STEER else StreamingBehavior.FOLLOW_UP
         } else {
             null
         }
+        updateDraft(agent, "")
         rpc {
             val resp = client.call(
                 Methods.CHAT_SEND,
@@ -568,6 +735,7 @@ class MuxlaneSession(private val app: Application) {
                     ChatSendParams(
                         agent = agent,
                         text = trimmed,
+                        attachments = attachments,
                         streamingBehavior = behavior,
                     ),
                 ),
@@ -593,6 +761,7 @@ class MuxlaneSession(private val app: Application) {
         val agent = _state.value.selectedAgent ?: return
         rpc {
             client.call(Methods.CHAT_ABORT, obj("agent" to agent)).error?.let { error(it.message) }
+            showToast("已发送中止请求", ToastLevel.INFO)
         }
     }
 
@@ -611,6 +780,7 @@ class MuxlaneSession(private val app: Application) {
                     ),
                 ),
             ).error?.let { error(it.message) }
+            showToast("已更新会话配置", ToastLevel.SUCCESS)
         }
     }
 
@@ -628,6 +798,7 @@ class MuxlaneSession(private val app: Application) {
                 resp.error?.let { error(it.message) }
                 removeApprovalLocal(agent, approvalId)
                 RelayService.cancelApprovalNotification(app, approvalId)
+                showToast("已回复审批请求", ToastLevel.SUCCESS)
             }.onFailure(::setError)
         }
     }
@@ -701,66 +872,107 @@ class MuxlaneSession(private val app: Application) {
     fun clearTerminal() {
         terminal.reset()
         redrawTerminal()
+        showToast("已清屏", ToastLevel.INFO)
     }
 
     fun loadPresets(project: String) {
-        rpc {
-            val response = client.call(Methods.PRESET_LIST, obj("project" to project))
-            val presets = muxlaneJson.decodeFromJsonElement(
-                kotlinx.serialization.builtins.ListSerializer(AgentPreset.serializer()),
-                response.result ?: error(response.error?.message ?: "无法加载终端预设"),
-            )
-            val worktrees = runCatching {
-                val wtResp = client.call(Methods.WORKTREE_LIST, obj("project" to project))
-                wtResp.result?.let {
-                    muxlaneJson.decodeFromJsonElement(WorktreeListResult.serializer(), it)
+        if (!_state.value.connected) {
+            _state.value = _state.value.copy(error = "连接未就绪")
+            start()
+            return
+        }
+        // Open sheet immediately with skeleton loading for crisp responsiveness
+        _state.value = _state.value.copy(
+            spawnProject = project,
+            presets = emptyList(),
+            worktrees = null,
+            loadingPresets = true,
+            spawning = false,
+            spawnError = null,
+            error = null,
+        )
+        scope.launch {
+            runCatching {
+                val response = client.call(Methods.PRESET_LIST, obj("project" to project))
+                val presets = muxlaneJson.decodeFromJsonElement(
+                    ListSerializer(AgentPreset.serializer()),
+                    response.result ?: error(response.error?.message ?: "无法加载预设"),
+                )
+                val worktrees = runCatching {
+                    val wtResp = client.call(Methods.WORKTREE_LIST, obj("project" to project))
+                    wtResp.result?.let {
+                        muxlaneJson.decodeFromJsonElement(WorktreeListResult.serializer(), it)
+                    }
+                }.getOrNull()
+                if (_state.value.spawnProject == project) {
+                    _state.value = _state.value.copy(
+                        presets = presets,
+                        worktrees = worktrees,
+                        loadingPresets = false,
+                        spawnError = null,
+                    )
                 }
-            }.getOrNull()
-            _state.value = _state.value.copy(
-                presets = presets,
-                worktrees = worktrees,
-                spawnProject = project,
-                error = null,
-            )
+            }.onFailure { err ->
+                if (_state.value.spawnProject == project) {
+                    _state.value = _state.value.copy(
+                        loadingPresets = false,
+                        spawnError = message(err),
+                    )
+                }
+            }
         }
     }
 
     fun spawn(preset: AgentPreset, worktree: String? = null) {
         val project = _state.value.spawnProject ?: return
+        if (_state.value.spawning) return
         val normalizedWorktree = worktree?.trim()?.takeIf { it.isNotEmpty() }
-        rpc {
-            val response = client.call(
-                Methods.AGENT_SPAWN,
-                encodeParams(
-                    AgentSpawnParams.serializer(),
-                    AgentSpawnParams(
-                        project = project,
-                        agentType = preset.agentType,
-                        program = preset.program.takeIf { preset.id != "shell" },
-                        args = preset.args,
-                        presetName = preset.label,
-                        worktree = normalizedWorktree,
+        _state.value = _state.value.copy(spawning = true, spawnError = null)
+        scope.launch {
+            runCatching {
+                val response = client.call(
+                    Methods.AGENT_SPAWN,
+                    encodeParams(
+                        AgentSpawnParams.serializer(),
+                        AgentSpawnParams(
+                            project = project,
+                            agentType = preset.agentType,
+                            program = preset.program.takeIf { preset.id != "shell" },
+                            args = preset.args,
+                            presetName = preset.label,
+                            worktree = normalizedWorktree,
+                        ),
                     ),
-                ),
-            )
-            response.error?.let { error(it.message) }
-            val spawned = response.result?.let {
-                runCatching { muxlaneJson.decodeFromJsonElement(AgentInstance.serializer(), it) }.getOrNull()
+                )
+                response.error?.let { error(it.message) }
+                val spawned = response.result?.let {
+                    runCatching { muxlaneJson.decodeFromJsonElement(AgentInstance.serializer(), it) }.getOrNull()
+                }
+                _state.value = _state.value.copy(
+                    spawnProject = null,
+                    presets = emptyList(),
+                    worktrees = null,
+                    loadingPresets = false,
+                    spawning = false,
+                    spawnError = null,
+                    projectCollapsedOverrides = _state.value.projectCollapsedOverrides - project,
+                    error = null,
+                )
+                refreshSnapshot()
+                if (spawned != null) openAgent(spawned.id)
+                showToast("已启动终端会话", ToastLevel.SUCCESS)
+            }.onFailure { err ->
+                _state.value = _state.value.copy(
+                    spawning = false,
+                    spawnError = message(err),
+                )
             }
-            _state.value = _state.value.copy(
-                spawnProject = null,
-                presets = emptyList(),
-                worktrees = null,
-                projectCollapsedOverrides = _state.value.projectCollapsedOverrides - project,
-                error = null,
-            )
-            refreshSnapshot()
-            if (spawned != null) openAgent(spawned.id)
         }
     }
 
     fun spawnChat(preset: AgentPreset, initialPrompt: String? = null, worktree: String? = null) {
         val project = _state.value.spawnProject ?: return
+        if (_state.value.spawning) return
         val driver = presetChatDriver(preset.agentType)
         if (driver == null) {
             spawn(preset, worktree = worktree)
@@ -768,42 +980,154 @@ class MuxlaneSession(private val app: Application) {
         }
         val prompt = initialPrompt?.trim()?.takeIf { it.isNotEmpty() }
         val normalizedWorktree = worktree?.trim()?.takeIf { it.isNotEmpty() }
-        rpc {
-            val response = client.call(
-                Methods.CHAT_SPAWN,
-                encodeParams(
-                    ChatSpawnParams.serializer(),
-                    ChatSpawnParams(
-                        project = project,
-                        agentType = preset.agentType,
-                        program = preset.program,
-                        args = preset.args.takeIf { it.isNotEmpty() },
-                        presetName = preset.label,
-                        driver = driver,
-                        initialPrompt = prompt,
-                        worktree = normalizedWorktree,
+        _state.value = _state.value.copy(spawning = true, spawnError = null)
+        scope.launch {
+            runCatching {
+                val response = client.call(
+                    Methods.CHAT_SPAWN,
+                    encodeParams(
+                        ChatSpawnParams.serializer(),
+                        ChatSpawnParams(
+                            project = project,
+                            agentType = preset.agentType,
+                            program = preset.program,
+                            args = preset.args.takeIf { it.isNotEmpty() },
+                            presetName = preset.label,
+                            driver = driver,
+                            initialPrompt = prompt,
+                            worktree = normalizedWorktree,
+                        ),
                     ),
-                ),
-            )
-            val spawned = muxlaneJson.decodeFromJsonElement(
-                AgentInstance.serializer(),
-                response.result ?: error(response.error?.message ?: "无法创建对话会话"),
-            )
-            _state.value = _state.value.copy(
-                spawnProject = null,
-                presets = emptyList(),
-                worktrees = null,
-                projectCollapsedOverrides = _state.value.projectCollapsedOverrides - project,
-                error = null,
-            )
-            refreshSnapshot()
-            refreshChatList()
-            openAgent(spawned.id)
+                )
+                val spawned = muxlaneJson.decodeFromJsonElement(
+                    AgentInstance.serializer(),
+                    response.result ?: error(response.error?.message ?: "无法创建对话会话"),
+                )
+                _state.value = _state.value.copy(
+                    spawnProject = null,
+                    presets = emptyList(),
+                    worktrees = null,
+                    loadingPresets = false,
+                    spawning = false,
+                    spawnError = null,
+                    projectCollapsedOverrides = _state.value.projectCollapsedOverrides - project,
+                    error = null,
+                )
+                refreshSnapshot()
+                refreshChatList()
+                openAgent(spawned.id)
+                showToast("已创建对话会话", ToastLevel.SUCCESS)
+            }.onFailure { err ->
+                _state.value = _state.value.copy(
+                    spawning = false,
+                    spawnError = message(err),
+                )
+            }
         }
     }
 
     fun closeSpawn() {
-        _state.value = _state.value.copy(spawnProject = null, presets = emptyList(), worktrees = null)
+        _state.value = _state.value.copy(
+            spawnProject = null,
+            presets = emptyList(),
+            worktrees = null,
+            loadingPresets = false,
+            spawning = false,
+            spawnError = null,
+        )
+    }
+
+    fun openAddProject() {
+        _state.value = _state.value.copy(showAddProject = true, addingProject = false, addProjectError = null)
+    }
+
+    fun closeAddProject() {
+        _state.value = _state.value.copy(showAddProject = false, addingProject = false, addProjectError = null)
+    }
+
+    fun addProject(path: String, name: String?, createIfMissing: Boolean) {
+        val trimmedPath = path.trim()
+        if (trimmedPath.isEmpty()) {
+            _state.value = _state.value.copy(addProjectError = "请输入远端项目路径")
+            return
+        }
+        if (_state.value.addingProject) return
+        _state.value = _state.value.copy(addingProject = true, addProjectError = null)
+        scope.launch {
+            runCatching {
+                val resp = client.call(
+                    Methods.PROJECT_ADD,
+                    encodeParams(
+                        ProjectAddParams.serializer(),
+                        ProjectAddParams(
+                            path = trimmedPath,
+                            name = name?.trim()?.takeIf { it.isNotEmpty() },
+                            createIfMissing = createIfMissing,
+                        ),
+                    ),
+                )
+                resp.error?.let { error(it.message) }
+                _state.value = _state.value.copy(
+                    showAddProject = false,
+                    addingProject = false,
+                    addProjectError = null,
+                )
+                refreshSnapshot()
+                showToast("已添加工作区", ToastLevel.SUCCESS)
+            }.onFailure { err ->
+                _state.value = _state.value.copy(
+                    addingProject = false,
+                    addProjectError = message(err),
+                )
+            }
+        }
+    }
+
+    fun requestDeleteProject(project: Project) {
+        _state.value = _state.value.copy(confirmDeleteProject = project)
+    }
+
+    fun cancelDeleteProject() {
+        _state.value = _state.value.copy(confirmDeleteProject = null)
+    }
+
+    fun confirmDeleteProject() {
+        val project = _state.value.confirmDeleteProject ?: return
+        rpc {
+            val resp = client.call(
+                Methods.PROJECT_DELETE,
+                encodeParams(ProjectDeleteParams.serializer(), ProjectDeleteParams(project.id)),
+            )
+            resp.error?.let { error(it.message) }
+            _state.value = _state.value.copy(confirmDeleteProject = null)
+            refreshSnapshot()
+            refreshChatList()
+            showToast("已移除工作区「${project.displayName()}」", ToastLevel.INFO)
+        }
+    }
+
+    fun requestRenameAgent(agent: AgentInstance) {
+        _state.value = _state.value.copy(renameAgentTarget = agent)
+    }
+
+    fun cancelRenameAgent() {
+        _state.value = _state.value.copy(renameAgentTarget = null)
+    }
+
+    fun confirmRenameAgent(newTitle: String) {
+        val target = _state.value.renameAgentTarget ?: return
+        val trimmed = newTitle.trim()
+        if (trimmed.isEmpty()) return
+        rpc {
+            val resp = client.call(
+                Methods.AGENT_RENAME,
+                encodeParams(AgentRenameParams.serializer(), AgentRenameParams(target.id, trimmed)),
+            )
+            resp.error?.let { error(it.message) }
+            _state.value = _state.value.copy(renameAgentTarget = null)
+            refreshSnapshot()
+            showToast("已重命名为「$trimmed」", ToastLevel.SUCCESS)
+        }
     }
 
     fun requestDelete(agent: String) {
@@ -828,6 +1152,7 @@ class MuxlaneSession(private val app: Application) {
             _state.value = _state.value.copy(
                 confirmDelete = null,
                 openTabs = nextTabs,
+                draftsByAgent = _state.value.draftsByAgent - agent,
                 chatTimelines = _state.value.chatTimelines - agent,
                 chatSessions = _state.value.chatSessions - agent,
                 globalApprovals = _state.value.globalApprovals.filterNot { it.agent == agent },
@@ -839,6 +1164,7 @@ class MuxlaneSession(private val app: Application) {
             }
             refreshSnapshot()
             refreshChatList()
+            showToast("已销毁远端会话", ToastLevel.INFO)
         }
     }
 
@@ -860,6 +1186,7 @@ class MuxlaneSession(private val app: Application) {
             )
             try {
                 var usedLan = false
+                val connectStart = SystemClock.elapsedRealtime()
                 val closed = target.lanUrl?.takeIf { it.isNotBlank() }?.let { lanUrl ->
                     runCatching {
                         val c = client.connect(lanUrl, timeoutMs = 1_500L)
@@ -878,7 +1205,9 @@ class MuxlaneSession(private val app: Application) {
                     response.result ?: error("认证失败"),
                 )
 
+                val helloStart = SystemClock.elapsedRealtime()
                 val helloResp = runCatching { client.call(Methods.SYSTEM_HELLO, JsonObject(emptyMap())) }.getOrNull()
+                val latency = (SystemClock.elapsedRealtime() - helloStart).coerceAtLeast(1L)
                 val hello = helloResp?.result?.let {
                     runCatching { muxlaneJson.decodeFromJsonElement(HelloResult.serializer(), it) }.getOrNull()
                 }
@@ -928,6 +1257,9 @@ class MuxlaneSession(private val app: Application) {
                     connected = true,
                     usingLan = usedLan,
                     e2eeActive = e2eeActive,
+                    serverVersion = hello?.version ?: result.machine.version,
+                    serverFeatures = hello?.features?.toSet().orEmpty(),
+                    lastLatencyMs = latency.coerceAtMost(SystemClock.elapsedRealtime() - connectStart + 1),
                     error = null,
                 )
                 client.call(Methods.EVENTS_SUBSCRIBE, JsonNull).error?.let { error(it.message) }
@@ -1042,6 +1374,7 @@ class MuxlaneSession(private val app: Application) {
             )
             resp.error?.let { error(it.message) }
             refreshBots()
+            showToast("已触发 Bot 运行", ToastLevel.SUCCESS)
         }
     }
 
@@ -1089,7 +1422,15 @@ class MuxlaneSession(private val app: Application) {
         redrawTerminal()
         val response = client.call(
             Methods.TERM_SUBSCRIBE,
-            encodeParams(TermSubscribeParams.serializer(), TermSubscribeParams(agent, true)),
+            encodeParams(
+                TermSubscribeParams.serializer(),
+                TermSubscribeParams(
+                    agent = agent,
+                    acceptReplayChunks = true,
+                    acceptReplayGzip = true,
+                    acceptDataGzip = true,
+                ),
+            ),
         )
         val result = muxlaneJson.decodeFromJsonElement(
             TermSubscribeResult.serializer(),
@@ -1102,9 +1443,7 @@ class MuxlaneSession(private val app: Application) {
         termSub = result.subId
         replayId = null
         nextChunk = 0
-        if (result.replayB64.isNotEmpty()) terminal.write(b64Decode(result.replayB64))
-        // Reset lastRemoteResize after subscription completes so any concurrent layout
-        // resize during TERM_SUBSCRIBE cannot suppress the post-subscribe resize sync.
+        if (result.replayB64.isNotEmpty()) terminal.write(gzipDecode(b64Decode(result.replayB64)))
         lastRemoteResize = null
         sendResizeIfNeeded(agent, terminal.cols, terminal.rows)
         markSeen(agent)
@@ -1211,6 +1550,10 @@ class MuxlaneViewModel(app: Application) : AndroidViewModel(app) {
     fun setHostId(hostId: String) = session.setHostId(hostId)
     fun pair() = session.pair()
     fun reconnect() = session.retryNow()
+    fun refreshAll() = session.refreshAll()
+    fun showToast(text: String, level: ToastLevel = ToastLevel.INFO) = session.showToast(text, level)
+    fun dismissToast() = session.dismissToast()
+    fun dismissError() = session.dismissError()
     fun beginAddMachine(relayUrl: String = "", hostId: String = "") = session.beginAddMachine(relayUrl, hostId)
     fun cancelAddMachine() = session.cancelAddMachine()
     fun selectMachine(hostId: String) = session.selectMachine(hostId)
@@ -1224,17 +1567,26 @@ class MuxlaneViewModel(app: Application) : AndroidViewModel(app) {
     fun openAgent(id: String) = session.openAgent(id)
     fun stepTab(delta: Int) = session.stepTab(delta)
     fun closeTab(agentId: String) = session.closeTab(agentId)
-    fun setHubTab(tab: HubTab) = session.setHubTab(tab)
+    fun setBrowseMode(mode: WorkspaceBrowseMode) = session.setBrowseMode(mode)
     fun setWorkspaceQuery(query: String) = session.setWorkspaceQuery(query)
-    fun setAgentGroupBy(groupBy: AgentGroupBy) = session.setAgentGroupBy(groupBy)
+    fun setSessionFilter(filter: SessionFilterMode) = session.setSessionFilter(filter)
     fun toggleAgentsNeedsYouOnly() = session.toggleAgentsNeedsYouOnly()
     fun toggleProjectCollapsed(projectId: String, currentlyCollapsed: Boolean) =
         session.toggleProjectCollapsed(projectId, currentlyCollapsed)
     fun toggleEmptyProjectsExpanded() = session.toggleEmptyProjectsExpanded()
+    fun setThemeMode(mode: AppThemeMode) = session.setThemeMode(mode)
+    fun setTerminalThemeMode(mode: TerminalThemeMode) = session.setTerminalThemeMode(mode)
     fun setTerminalTextScale(scale: Float) = session.setTerminalTextScale(scale)
     fun setChatTextScale(scale: Float) = session.setChatTextScale(scale)
+    fun dismissNotificationPrompt() = session.dismissNotificationPrompt()
+    fun addQuickCommand(label: String, command: String, forChat: Boolean, forTerminal: Boolean) =
+        session.addQuickCommand(label, command, forChat, forTerminal)
+    fun removeQuickCommand(id: String) = session.removeQuickCommand(id)
+    fun resetQuickCommands() = session.resetQuickCommands()
+    fun updateDraft(agentId: String, text: String) = session.updateDraft(agentId, text)
     fun closeAgent() = session.closeAgent()
-    fun sendChatPrompt(text: String, steer: Boolean = true) = session.sendChatPrompt(text, steer)
+    fun sendChatPrompt(text: String, attachments: List<ChatAttachment> = emptyList(), steer: Boolean = true) =
+        session.sendChatPrompt(text, attachments, steer)
     fun deleteQueuedMessage(agent: String, messageId: String) = session.deleteQueuedMessage(agent, messageId)
     fun abortChat() = session.abortChat()
     fun configureChat(provider: String? = null, modelId: String? = null, thinkingLevel: String? = null) =
@@ -1251,6 +1603,16 @@ class MuxlaneViewModel(app: Application) : AndroidViewModel(app) {
     fun spawnChat(preset: AgentPreset, initialPrompt: String? = null, worktree: String? = null) =
         session.spawnChat(preset, initialPrompt, worktree)
     fun closeSpawn() = session.closeSpawn()
+    fun openAddProject() = session.openAddProject()
+    fun closeAddProject() = session.closeAddProject()
+    fun addProject(path: String, name: String?, createIfMissing: Boolean) =
+        session.addProject(path, name, createIfMissing)
+    fun requestDeleteProject(project: Project) = session.requestDeleteProject(project)
+    fun cancelDeleteProject() = session.cancelDeleteProject()
+    fun confirmDeleteProject() = session.confirmDeleteProject()
+    fun requestRenameAgent(agent: AgentInstance) = session.requestRenameAgent(agent)
+    fun cancelRenameAgent() = session.cancelRenameAgent()
+    fun confirmRenameAgent(newTitle: String) = session.confirmRenameAgent(newTitle)
     fun requestDelete(agent: String) = session.requestDelete(agent)
     fun cancelDelete() = session.cancelDelete()
     fun confirmDelete() = session.confirmDelete()

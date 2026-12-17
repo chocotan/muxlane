@@ -19,6 +19,7 @@ import androidx.compose.foundation.verticalScroll
 import androidx.compose.material3.*
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
@@ -79,7 +80,8 @@ class QrScanActivity : ComponentActivity() {
         }
         cameraGranted = checkSelfPermission(Manifest.permission.CAMERA) == PackageManager.PERMISSION_GRANTED
         setContent {
-            MuxlaneTheme {
+            val prefs = remember { PrefsStore(this@QrScanActivity).loadSettings() }
+            MuxlaneTheme(themeMode = prefs.themeMode, terminalThemeMode = prefs.terminalThemeMode) {
                 Surface(Modifier.fillMaxSize(), shape = Square) {
                     Column(Modifier.fillMaxSize().safeDrawingPadding()) {
                         Row(Modifier.fillMaxWidth().padding(horizontal = 16.dp), verticalAlignment = Alignment.CenterVertically) {
