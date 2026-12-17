@@ -23,8 +23,8 @@ android {
         applicationId = "com.muxlane.android"
         minSdk = 26
         targetSdk = 34
-        versionCode = 7
-        versionName = "0.0.38"
+        versionCode = 8
+        versionName = "0.0.39"
         testInstrumentationRunner = "androidx.test.runner.AndroidJUnitRunner"
     }
     buildTypes {
