@@ -5,8 +5,10 @@ mod relay;
 mod state;
 mod subs;
 mod supervisor;
+pub mod worktree;
 
 pub use api::ProjectAddError;
+pub use worktree::WorktreeError;
 pub use relay::{validate_relay_credentials, PairOffer, RelayHandle};
 pub use state::ServerState;
 pub use subs::SubRegistry;
@@ -340,6 +342,8 @@ impl MuxlaneServer {
                     args: spec.args,
                     provider_session_id: prov_id,
                     provider_session_file: prov_file,
+                    worktree: agent.worktree.clone(),
+                    workdir: agent.workdir.clone(),
                 })
             })
             .collect();
@@ -408,6 +412,7 @@ impl MuxlaneServer {
                     muxlane_core::protocol::features::CHAT_APPROVAL.into(),
                     muxlane_core::protocol::features::E2EE.into(),
                     muxlane_core::protocol::features::BOTS.into(),
+                    muxlane_core::protocol::features::WORKTREE.into(),
                 ],
                 lan_ws_url: self.lan_ws_url(),
             })?,
@@ -557,6 +562,8 @@ impl MuxlaneServer {
                 let message = error.to_string();
                 let code = if error.downcast_ref::<crate::api::NoSuchProject>().is_some() {
                     "no_such_project"
+                } else if error.downcast_ref::<crate::worktree::WorktreeError>().is_some() {
+                    muxlane_core::protocol::error_codes::WORKTREE_FAILED
                 } else {
                     "spawn_failed"
                 };
@@ -848,6 +855,18 @@ impl MuxlaneServer {
         }
     }
 
+    async fn handle_worktree_list(&self, req: Request) -> anyhow::Result<Response> {
+        let params =
+            match serde_json::from_value::<muxlane_core::protocol::WorktreeListParams>(req.params) {
+                Ok(params) => params,
+                Err(error) => return Ok(Response::err(req.id, "bad_params", error.to_string())),
+            };
+        match self.list_worktrees(&params.project).await {
+            Ok(result) => Ok(Response::ok(req.id, serde_json::to_value(result)?)),
+            Err(error) => Ok(Response::err(req.id, "no_such_project", error.to_string())),
+        }
+    }
+
     async fn handle_chat_spawn(&self, req: Request) -> anyhow::Result<Response> {
         let params =
             match serde_json::from_value::<muxlane_core::protocol::ChatSpawnParams>(req.params) {
@@ -859,6 +878,8 @@ impl MuxlaneServer {
             Err(error) => {
                 let code = if error.downcast_ref::<api::NoSuchProject>().is_some() {
                     "no_such_project"
+                } else if error.downcast_ref::<crate::worktree::WorktreeError>().is_some() {
+                    muxlane_core::protocol::error_codes::WORKTREE_FAILED
                 } else {
                     "spawn_failed"
                 };
@@ -1372,6 +1393,7 @@ impl MuxlaneServer {
                                 }
                             }
                             methods::PRESET_LIST => self.handle_preset_list(req).await?,
+                            methods::WORKTREE_LIST => self.handle_worktree_list(req).await?,
                             methods::CHAT_SPAWN => self.handle_chat_spawn(req).await?,
                             methods::CHAT_LIST => self.handle_chat_list(req).await?,
                             methods::CHAT_HISTORY => self.handle_chat_history(req).await?,
@@ -1503,6 +1525,7 @@ impl muxlane_bots::BotHostBridge for ServerBotBridge {
                 model: bot.model,
                 thinking_level: bot.thinking_level,
                 env: None,
+                worktree: None,
             };
             let inst = srv.spawn_chat_in_cwd(params, Some(cwd)).await?;
             Ok(inst.id)

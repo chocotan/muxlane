@@ -48,4 +48,36 @@ class ProtocolTest {
         val src = "你好".toByteArray(Charsets.UTF_8)
         assertTrue(b64Decode(b64Encode(src)).contentEquals(src))
     }
+
+    @Test
+    fun worktreeProtocolModelsRoundTrip() {
+        val list = muxlaneJson.decodeFromString(
+            WorktreeListResult.serializer(),
+            """{"is_git_repo":true,"worktrees":[{"path":"/repo","branch":"main","name":"main","head":"abc1234","is_main":true,"managed":false},{"path":"/repo/.muxlane-worktrees/feat/wt","branch":"feat/wt","name":"feat/wt","head":"def5678","is_main":false,"managed":true}]}""",
+        )
+        assertTrue(list.isGitRepo)
+        assertEquals(2, list.worktrees.size)
+        assertTrue(list.worktrees[0].isMain)
+        assertTrue(list.worktrees[1].managed)
+        assertEquals("feat/wt", list.worktrees[1].branch)
+
+        val snap = muxlaneJson.decodeFromString(
+            Snapshot.serializer(),
+            """{"agents":[{"id":"a1","project":"p1","agent_type":"pi","title":"Pi","worktree":"feat/wt","workdir":"/repo/.muxlane-worktrees/feat/wt"}]}""",
+        )
+        assertEquals("feat/wt", snap.agents[0].worktree)
+        assertEquals("/repo/.muxlane-worktrees/feat/wt", snap.agents[0].workdir)
+
+        val spawnJson = encodeFrame(
+            Request(
+                9,
+                Methods.AGENT_SPAWN,
+                encodeParams(
+                    AgentSpawnParams.serializer(),
+                    AgentSpawnParams(project = "p1", agentType = AgentType.SHELL, worktree = "feat/wt"),
+                ),
+            ),
+        )
+        assertTrue(spawnJson.contains("\"worktree\":\"feat/wt\""))
+    }
 }

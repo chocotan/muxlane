@@ -24,6 +24,8 @@ fn populate(app: &mut MuxlaneApp, window: &mut Window, cx: &mut Context<MuxlaneA
             status_since: 0,
             seen: true,
             tmux_session: None,
+            worktree: None,
+            workdir: None,
         });
         let (sender, _receiver) = tokio::sync::mpsc::unbounded_channel();
         let term = MuxlaneApp::create_remote_term(

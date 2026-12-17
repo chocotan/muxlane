@@ -45,6 +45,22 @@ export interface AgentInstance {
   status_since: number;
   seen: boolean;
   tmux_session?: string | null;
+  worktree?: string | null;
+  workdir?: string | null;
+}
+
+export interface WorktreeInfo {
+  path: string;
+  branch?: string | null;
+  name: string;
+  head?: string | null;
+  is_main: boolean;
+  managed: boolean;
+}
+
+export interface WorktreeListResult {
+  is_git_repo: boolean;
+  worktrees: WorktreeInfo[];
 }
 
 export interface Snapshot {
@@ -490,6 +506,7 @@ export const Methods = {
   PROJECT_ADD: "project.add",
   PROJECT_DELETE: "project.delete",
   PRESET_LIST: "preset.list",
+  WORKTREE_LIST: "worktree.list",
   CHAT_SPAWN: "chat.spawn",
   CHAT_LIST: "chat.list",
   CHAT_HISTORY: "chat.history",

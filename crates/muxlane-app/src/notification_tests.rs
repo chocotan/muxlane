@@ -36,6 +36,8 @@ fn remote_snapshot(status: AgentStatus, since: u64) -> muxlane_core::model::Snap
                 status_since: since,
                 seen: false,
                 tmux_session: None,
+                worktree: None,
+                workdir: None,
             })
             .collect(),
         ..Default::default()
@@ -90,6 +92,8 @@ fn inactive_main_window_does_not_swallow_the_selected_sessions_result() {
                     status_since: 10,
                     seen: true,
                     tmux_session: None,
+                    worktree: None,
+                    workdir: None,
                 });
                 let (sender, _receiver) = tokio::sync::mpsc::unbounded_channel();
                 let term = MuxlaneApp::create_remote_term(
@@ -152,6 +156,8 @@ fn focused_local_results_stay_read_after_window_switch_and_late_snapshot() {
                                 status_since: 10,
                                 seen: true,
                                 tmux_session: None,
+                                worktree: None,
+                                workdir: None,
                             });
                             let (sender, _receiver) = tokio::sync::mpsc::unbounded_channel();
                             let term = MuxlaneApp::create_remote_term(
@@ -597,6 +603,8 @@ fn opening_remote_results_then_adding_shell_does_not_restore_attention() {
                     status_since: 20,
                     seen: true,
                     tmux_session: None,
+                    worktree: None,
+                    workdir: None,
                 };
                 // The spawn response opens the new shell before state.changed refreshes everything.
                 cx.update_window(window, |_, window, cx| {
@@ -688,6 +696,8 @@ fn terminal_notification_click_keeps_terminal_routing() {
                     status_since: 0,
                     seen: false,
                     tmux_session: None,
+                    worktree: None,
+                    workdir: None,
                 });
                 let (sender, _receiver) = tokio::sync::mpsc::unbounded_channel();
                 let terminal = MuxlaneApp::create_remote_term(

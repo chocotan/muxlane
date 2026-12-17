@@ -179,7 +179,7 @@ export const RightSidebar: React.FC<RightSidebarProps> = ({
   const startXRef = useRef(0);
   const startWidthRef = useRef(width);
 
-  const projectPath = activeProject?.path ?? null;
+  const projectPath = activeAgent?.workdir ?? activeProject?.path ?? null;
 
   const refreshGitChanges = useCallback(
     async (silent = false) => {
@@ -386,8 +386,13 @@ export const RightSidebar: React.FC<RightSidebarProps> = ({
                   <div className="flex min-w-0 items-center gap-1.5 font-mono text-[11px] text-ink-2">
                     <GitBranch className="h-3.5 w-3.5 shrink-0 text-ink-muted" strokeWidth={1.75} />
                     <span className="truncate font-medium text-ink-strong">
-                      {gitChanges?.branch || activeProject?.branch || activeProject?.name}
+                      {gitChanges?.branch || activeAgent?.worktree || activeProject?.branch || activeProject?.name}
                     </span>
+                    {activeAgent?.worktree && (
+                      <span className="shrink-0 border border-line-subtle bg-elevated px-1 py-0 text-[9.5px] text-ink-muted">
+                        worktree
+                      </span>
+                    )}
                     {gitChanges?.isRepo && gitChanges.files.length > 0 && (
                       <span className="flex shrink-0 items-center gap-1.5 tabular-nums">
                         <span style={{ color: "var(--diff-add-fg)" }}>+{totalGitStats.add}</span>
@@ -593,9 +598,35 @@ export const RightSidebar: React.FC<RightSidebarProps> = ({
 
               {/* Metadata Grid */}
               <div className="divide-y divide-line-subtle border border-line-subtle bg-elevated text-[11.5px]">
+                {activeAgent.worktree && (
+                  <div className="flex items-center justify-between gap-2 px-2.5 py-2">
+                    <span className="shrink-0 text-ink-muted">Worktree</span>
+                    <div className="flex min-w-0 items-center gap-1">
+                      <span className="truncate font-mono text-ink" title={activeAgent.worktree}>
+                        {activeAgent.worktree}
+                      </span>
+                      <InlineCopyButton text={activeAgent.worktree} title="复制 Worktree 名称" />
+                    </div>
+                  </div>
+                )}
+
+                {activeAgent.workdir && (
+                  <div className="flex items-center justify-between gap-2 px-2.5 py-2">
+                    <span className="shrink-0 text-ink-muted">工作目录</span>
+                    <div className="flex min-w-0 items-center gap-1">
+                      <span className="truncate font-mono text-ink" title={activeAgent.workdir}>
+                        {activeAgent.workdir}
+                      </span>
+                      <InlineCopyButton text={activeAgent.workdir} title="复制工作目录" />
+                    </div>
+                  </div>
+                )}
+
                 {activeProject && (
                   <div className="flex items-center justify-between gap-2 px-2.5 py-2">
-                    <span className="shrink-0 text-ink-muted">工作区</span>
+                    <span className="shrink-0 text-ink-muted">
+                      {activeAgent.workdir ? "项目目录" : "工作区"}
+                    </span>
                     <div className="flex min-w-0 items-center gap-1">
                       <span className="truncate font-mono text-ink" title={activeProject.path}>
                         {activeProject.path}

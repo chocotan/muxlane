@@ -1181,6 +1181,24 @@ private fun DshSessionRow(
                     )
                     Text("·", style = MaterialTheme.typography.labelSmall, color = MuxControlLine)
                 }
+                agent.worktree?.takeIf { it.isNotBlank() }?.let { wt ->
+                    Box(
+                        Modifier
+                            .background(MuxBg1, Square)
+                            .border(BorderStroke(1.dp, MuxLine), Square)
+                            .padding(horizontal = 4.dp, vertical = 1.dp),
+                    ) {
+                        Text(
+                            wt,
+                            style = MaterialTheme.typography.labelSmall,
+                            color = MuxFg1,
+                            fontFamily = MonoFamily,
+                            maxLines = 1,
+                            overflow = TextOverflow.Ellipsis,
+                            modifier = Modifier.widthIn(max = 96.dp),
+                        )
+                    }
+                }
                 Text(
                     driverLabel,
                     style = MaterialTheme.typography.labelSmall,

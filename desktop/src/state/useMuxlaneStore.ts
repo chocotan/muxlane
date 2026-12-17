@@ -25,6 +25,7 @@ import {
   type TermDataEvent,
   type TermReplayChunkEvent,
   type TermResyncEvent,
+  type WorktreeListResult,
 } from "../shared/protocol";
 import {
   applyChatDelta,
@@ -124,6 +125,9 @@ export function useMuxlaneStore(options: MuxlaneStoreOptions = {}) {
   const [bots, setBots] = useState<BotDefinition[]>([]);
   const [botRuns, setBotRuns] = useState<BotRunRecord[]>([]);
   const [presetsByProject, setPresetsByProject] = useState<Record<string, AgentPreset[]>>({});
+  const [worktreesByProject, setWorktreesByProject] = useState<Record<string, WorktreeListResult>>(
+    {},
+  );
   const [toasts, setToasts] = useState<ToastItem[]>([]);
   const [outdatedDaemon, setOutdatedDaemon] = useState(false);
 
@@ -621,6 +625,20 @@ export function useMuxlaneStore(options: MuxlaneStoreOptions = {}) {
     }
   }, [pushToast]);
 
+  const loadWorktrees = useCallback(async (projectId: string): Promise<WorktreeListResult> => {
+    try {
+      const result = await window.muxlane.rpc<WorktreeListResult>(Methods.WORKTREE_LIST, {
+        project: projectId,
+      });
+      setWorktreesByProject((prev) => ({ ...prev, [projectId]: result }));
+      return result;
+    } catch {
+      const fallback: WorktreeListResult = { is_git_repo: false, worktrees: [] };
+      setWorktreesByProject((prev) => ({ ...prev, [projectId]: fallback }));
+      return fallback;
+    }
+  }, []);
+
   const addProject = useCallback(
     async (projectPath: string, createIfMissing = false): Promise<Project | null> => {
       try {
@@ -658,9 +676,11 @@ export function useMuxlaneStore(options: MuxlaneStoreOptions = {}) {
       preset: AgentPreset;
       surface: SessionViewMode;
       initialPrompt?: string;
+      worktree?: string;
     }) => {
       try {
         const driverKind = presetChatDriver(opts.preset.agent_type);
+        const worktree = opts.worktree?.trim() || undefined;
         let inst: AgentInstance;
         if (opts.surface === "chat" && driverKind) {
           inst = await window.muxlane.rpc<AgentInstance>(Methods.CHAT_SPAWN, {
@@ -670,6 +690,7 @@ export function useMuxlaneStore(options: MuxlaneStoreOptions = {}) {
             preset_name: opts.preset.label,
             driver: driverKind,
             initial_prompt: opts.initialPrompt?.trim() || undefined,
+            worktree,
           });
         } else {
           inst = await window.muxlane.rpc<AgentInstance>(Methods.AGENT_SPAWN, {
@@ -678,6 +699,7 @@ export function useMuxlaneStore(options: MuxlaneStoreOptions = {}) {
             program: opts.preset.agent_type === "shell" ? undefined : opts.preset.program,
             args: opts.preset.args,
             preset_name: opts.preset.label,
+            worktree,
           });
         }
         await refreshState();
@@ -685,7 +707,7 @@ export function useMuxlaneStore(options: MuxlaneStoreOptions = {}) {
         return inst;
       } catch (err) {
         pushToast(`启动会话失败: ${(err as Error).message}`, "error");
-        return null;
+        throw err;
       }
     },
     [openAgent, pushToast, refreshState],
@@ -852,6 +874,7 @@ export function useMuxlaneStore(options: MuxlaneStoreOptions = {}) {
     setBots([]);
     setBotRuns([]);
     setPresetsByProject({});
+    setWorktreesByProject({});
     setOutdatedDaemon(false);
   }, []);
 
@@ -917,6 +940,7 @@ export function useMuxlaneStore(options: MuxlaneStoreOptions = {}) {
     bots,
     botRuns,
     presetsByProject,
+    worktreesByProject,
     toasts,
     dismissToast,
     pushToast,
@@ -931,6 +955,7 @@ export function useMuxlaneStore(options: MuxlaneStoreOptions = {}) {
     deleteWebSession,
     registerTermListener,
     loadPresets,
+    loadWorktrees,
     addProject,
     deleteProject,
     spawnSession,

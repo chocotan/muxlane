@@ -41,6 +41,8 @@ impl MuxlaneServer {
                     saved.title_is_custom,
                     &saved.tmux_session,
                     &project,
+                    saved.worktree.clone(),
+                    saved.workdir.clone(),
                 )
                 .await
                 .ok()
@@ -73,13 +75,18 @@ impl MuxlaneServer {
             {
                 continue;
             }
+            let working_dir = saved
+                .workdir
+                .clone()
+                .filter(|dir| dir.is_dir())
+                .unwrap_or_else(|| project.path.clone());
             let spec = muxlane_chat::DriverLaunchSpec {
                 agent: saved.agent_id.clone(),
                 agent_type: saved.agent_type,
                 driver_kind: saved.driver_kind,
                 program: saved.program.clone(),
                 args: saved.args.clone(),
-                cwd: project.path.clone(),
+                cwd: working_dir,
                 env: Vec::new(),
                 provider_session: saved
                     .provider_session_file
@@ -105,6 +112,8 @@ impl MuxlaneServer {
                 status_since: muxlane_core::model::now_secs(),
                 seen: true,
                 tmux_session: None,
+                worktree: saved.worktree.clone(),
+                workdir: saved.workdir.clone(),
             };
             self.state.write().await.add_agent(project, instance);
         }
@@ -273,12 +282,15 @@ impl MuxlaneServer {
                 agent.title_is_custom,
                 &tmux_session,
                 &project,
+                agent.worktree.clone(),
+                agent.workdir.clone(),
             )
             .await?;
         self.sessions.lock().await.insert(id.clone(), session);
         Ok(())
     }
 
+    #[allow(clippy::too_many_arguments)]
     async fn attach_tmux(
         &self,
         agent_id: &AgentId,
@@ -287,11 +299,17 @@ impl MuxlaneServer {
         title_is_custom: bool,
         tmux_session: &str,
         project: &Project,
+        worktree: Option<String>,
+        workdir: Option<std::path::PathBuf>,
     ) -> anyhow::Result<(AgentInstance, Arc<muxlane_term::PtySession>)> {
+        let cwd = workdir
+            .clone()
+            .filter(|dir| dir.is_dir())
+            .unwrap_or_else(|| project.path.clone());
         let cfg = muxlane_term::LaunchCfg {
             agent: agent_id.clone(),
             agent_type,
-            cwd: project.path.clone(),
+            cwd,
             env: vec![
                 ("MUXLANE_AGENT_ID".into(), agent_id.clone()),
                 (
@@ -319,6 +337,8 @@ impl MuxlaneServer {
             status_since: muxlane_core::model::now_secs(),
             seen: true,
             tmux_session: Some(tmux_session.to_string()),
+            worktree,
+            workdir,
         };
         Ok((instance, session))
     }

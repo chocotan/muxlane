@@ -131,6 +131,12 @@ pub struct AgentInstance {
     /// 所在 tmux 会话名（若经 tmux 启动）
     #[serde(default)]
     pub tmux_session: Option<String>,
+    /// 关联的 git worktree 名称/分支标签（未指定或为主工作区时为 None）
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub worktree: Option<String>,
+    /// 实际运行工作目录（位于独立 worktree 时为 worktree 路径，否则为 None）
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub workdir: Option<PathBuf>,
 }
 
 fn default_true() -> bool {
@@ -203,18 +209,22 @@ mod tests {
                 status_since: 1700000000,
                 seen: true,
                 tmux_session: None,
+                worktree: Some("feat/login".into()),
+                workdir: Some("/tmp/zbase/.muxlane-worktrees/feat/login".into()),
             }],
         };
         let json = serde_json::to_string(&snap).unwrap();
         let back: Snapshot = serde_json::from_str(&json).unwrap();
         assert_eq!(back, snap);
         let mut legacy = serde_json::to_value(&snap).unwrap();
-        legacy["agents"][0]
-            .as_object_mut()
-            .unwrap()
-            .remove("title_is_custom");
+        let agent_obj = legacy["agents"][0].as_object_mut().unwrap();
+        agent_obj.remove("title_is_custom");
+        agent_obj.remove("worktree");
+        agent_obj.remove("workdir");
         let legacy: Snapshot = serde_json::from_value(legacy).unwrap();
         assert!(!legacy.agents[0].title_is_custom);
+        assert_eq!(legacy.agents[0].worktree, None);
+        assert_eq!(legacy.agents[0].workdir, None);
     }
 
     #[test]

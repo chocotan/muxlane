@@ -12,6 +12,8 @@ fn rename_fixture() -> AgentInstance {
         status_since: 1,
         seen: true,
         tmux_session: None,
+        worktree: None,
+        workdir: None,
     }
 }
 

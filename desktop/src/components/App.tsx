@@ -398,8 +398,13 @@ export const App: React.FC = () => {
                                     className="flex w-full items-center justify-between gap-2 px-2 py-1 text-left text-[12px] text-ink hover:bg-hover hover:text-ink-strong transition-colors cursor-pointer"
                                   >
                                     <span className="truncate">{a.title}</span>
-                                    <span className="shrink-0 font-mono text-[10px] text-ink-muted">
-                                      {a.agent_type}
+                                    <span className="flex shrink-0 items-center gap-1.5 font-mono text-[10px] text-ink-muted">
+                                      {a.worktree && (
+                                        <span className="max-w-[110px] truncate border border-line-subtle bg-canvas px-1">
+                                          {a.worktree}
+                                        </span>
+                                      )}
+                                      <span>{a.agent_type}</span>
                                     </span>
                                   </button>
                                 ))}
@@ -543,7 +548,9 @@ export const App: React.FC = () => {
         initialProjectId={newSessionProjectId}
         defaultSurface={settings.defaultViewMode}
         presetsByProject={store.presetsByProject}
+        worktreesByProject={store.worktreesByProject}
         onLoadPresets={store.loadPresets}
+        onLoadWorktrees={store.loadWorktrees}
         onClose={() => setNewSessionOpen(false)}
         onSpawn={store.spawnSession}
         onCreateWebSession={store.createWebSession}

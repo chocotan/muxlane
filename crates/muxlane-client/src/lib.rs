@@ -350,6 +350,7 @@ pub async fn spawn_agent(
                 args: preset.map(|p| p.args.clone()),
                 env: preset.map(|p| p.env.clone().into_iter().collect()),
                 preset_name: preset.map(|p| p.label.clone()),
+                worktree: None,
             })?,
         )
         .await?;
@@ -663,6 +664,21 @@ pub async fn bot_runs(
     Ok(res.runs)
 }
 
+pub async fn list_worktrees(
+    conn: &mut Connection,
+    project: &muxlane_core::model::ProjectId,
+) -> anyhow::Result<muxlane_core::protocol::WorktreeListResult> {
+    let value = conn
+        .call(
+            muxlane_core::protocol::methods::WORKTREE_LIST,
+            serde_json::to_value(muxlane_core::protocol::WorktreeListParams {
+                project: project.clone(),
+            })?,
+        )
+        .await?;
+    Ok(serde_json::from_value(value)?)
+}
+
 #[derive(Debug, Clone)]
 pub enum ChatStreamUpdate {
     History(muxlane_core::protocol::ChatHistoryResult),
@@ -780,6 +796,8 @@ mod tests {
                 status_since: 0,
                 seen: true,
                 tmux_session: None,
+                worktree: None,
+                workdir: None,
             };
             write_frame(
                 &mut write,

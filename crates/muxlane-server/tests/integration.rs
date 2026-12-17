@@ -135,6 +135,8 @@ async fn launch_agent(
         status_since: muxlane_core::model::now_secs(),
         seen: true,
         tmux_session: None,
+        worktree: None,
+        workdir: None,
     };
     server.restore_agent(project, instance, sess).await;
     agent_id
@@ -271,6 +273,7 @@ async fn immediate_persistence_tracks_project_agent_and_supervisor_removal() {
             args: Some(vec!["-c".into(), "sleep 30".into()]),
             env: None,
             preset_name: None,
+            worktree: None,
         })
         .await
         .unwrap();
@@ -299,6 +302,7 @@ async fn immediate_persistence_tracks_project_agent_and_supervisor_removal() {
             args: Some(vec!["-c".into(), "exit 0".into()]),
             env: None,
             preset_name: None,
+            worktree: None,
         })
         .await
         .unwrap();
@@ -1010,6 +1014,7 @@ fn spawn_and_delete_agent_from_non_tokio_thread() {
                 args: Some(vec!["-c".into(), "sleep 30".into()]),
                 env: None,
                 preset_name: None,
+                worktree: None,
             })
             .await
         })
@@ -1082,6 +1087,7 @@ async fn restore_sessions_publishes_one_batched_notification_with_all_sessions()
                 args: Some(vec!["-c".into(), "sleep 30".into()]),
                 env: None,
                 preset_name: None,
+                worktree: None,
             })
             .await
             .unwrap();
@@ -1100,6 +1106,8 @@ async fn restore_sessions_publishes_one_batched_notification_with_all_sessions()
             title: format!("restored {i}"),
             title_is_custom: i == 0,
             tmux_session: tmux,
+            worktree: None,
+            workdir: None,
         });
     }
     // Forget them from this server so restore has to re-attach.
@@ -1170,6 +1178,7 @@ async fn shell_foreground_agent_identity_tracks_process_entry_exit_and_reentry()
             args: Some(vec!["--noprofile".into(), "--norc".into(), "-i".into()]),
             env: Some(vec![("PS1".into(), "MUXLANE_TEST_READY> ".into())]),
             preset_name: Some("Shell".into()),
+            worktree: None,
         })
         .await
         .unwrap();
@@ -1541,6 +1550,7 @@ async fn pty_bridge_syncs_live_terminal_and_chat_two_way_via_rpc() {
             ]),
             env: None,
             preset_name: Some("Pi".into()),
+            worktree: None,
         })
         .await
         .unwrap();
@@ -1676,4 +1686,158 @@ async fn pty_bridge_syncs_live_terminal_and_chat_two_way_via_rpc() {
     .await
     .expect("timed out waiting for live CHAT_DELTA from JSONL append");
     assert!(got_assistant_delta);
+}
+
+#[tokio::test]
+async fn worktree_rpc_lists_creates_reuses_persists_and_preserves_on_delete() {
+    let (srv, sock, _state, _dirty, dir) = spawn_server().await;
+    let store_path = dir.path().join("state.json");
+    srv.set_persistence_path(store_path.clone());
+
+    let repo_dir = dir.path().join("wt-repo");
+    std::fs::create_dir(&repo_dir).unwrap();
+    let run_git = |args: &[&str]| {
+        let status = std::process::Command::new("git")
+            .args(args)
+            .current_dir(&repo_dir)
+            .status()
+            .expect("git");
+        assert!(status.success(), "git {:?} failed", args);
+    };
+    run_git(&["init", "-b", "main"]);
+    run_git(&["config", "user.email", "test@muxlane.dev"]);
+    run_git(&["config", "user.name", "Test"]);
+    std::fs::write(repo_dir.join("README.md"), "wt test\n").unwrap();
+    run_git(&["add", "."]);
+    run_git(&["-c", "commit.gpgsign=false", "commit", "-m", "init"]);
+
+    let project = srv
+        .add_project(project_params(repo_dir.display().to_string(), false))
+        .await
+        .unwrap();
+
+    // 1. system.hello advertises worktree feature
+    let hello = rpc_call(&sock, methods::SYSTEM_HELLO, serde_json::json!({})).await;
+    let hello: muxlane_core::protocol::HelloResult =
+        serde_json::from_value(hello.result.unwrap()).unwrap();
+    assert!(hello
+        .features
+        .iter()
+        .any(|f| f == muxlane_core::protocol::features::WORKTREE));
+
+    // 2. worktree.list initially returns only main
+    let list_resp = rpc_call(
+        &sock,
+        methods::WORKTREE_LIST,
+        serde_json::json!({ "project": project.id }),
+    )
+    .await;
+    let initial_list: muxlane_core::protocol::WorktreeListResult =
+        serde_json::from_value(list_resp.result.unwrap()).unwrap();
+    assert!(initial_list.is_git_repo);
+    assert_eq!(initial_list.worktrees.len(), 1);
+    assert!(initial_list.worktrees[0].is_main);
+
+    // 3. agent.spawn with invalid worktree name returns WORKTREE_FAILED
+    let bad_resp = rpc_call(
+        &sock,
+        methods::AGENT_SPAWN,
+        serde_json::json!({
+            "project": project.id,
+            "agent_type": "shell",
+            "worktree": "-invalid-name",
+        }),
+    )
+    .await;
+    assert_eq!(
+        bad_resp.error.unwrap().code,
+        muxlane_core::protocol::error_codes::WORKTREE_FAILED
+    );
+
+    // 4. agent.spawn with worktree creates managed worktree & launches inside it
+    let spawn_resp = rpc_call(
+        &sock,
+        methods::AGENT_SPAWN,
+        serde_json::json!({
+            "project": project.id,
+            "agent_type": "shell",
+            "program": "/bin/sh",
+            "args": ["-c", "pwd; sleep 30"],
+            "worktree": "feat/rpc-wt",
+        }),
+    )
+    .await;
+    assert!(spawn_resp.error.is_none(), "{:?}", spawn_resp.error);
+    let spawned: AgentInstance = serde_json::from_value(spawn_resp.result.unwrap()).unwrap();
+    let _cleanup1 = spawned
+        .tmux_session
+        .clone()
+        .map(KillTmuxSessionOnDrop);
+    assert_eq!(spawned.worktree.as_deref(), Some("feat/rpc-wt"));
+    let wt_dir = spawned.workdir.clone().expect("workdir should be set");
+    assert!(wt_dir.is_dir());
+    assert!(wt_dir.ends_with(".muxlane-worktrees/feat/rpc-wt"));
+
+    // Verify PTY actually started in the worktree directory
+    let session = srv.session(&spawned.id).await.unwrap();
+    let expected_pwd = wt_dir.display().to_string();
+    tokio::time::timeout(std::time::Duration::from_secs(5), async {
+        loop {
+            if String::from_utf8_lossy(&session.replay_tail(4096)).contains(&expected_pwd) {
+                break;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(25)).await;
+        }
+    })
+    .await
+    .expect("spawned session did not run inside worktree cwd");
+
+    // Verify persisted state saves worktree & workdir
+    let saved = muxlane_store::load(&store_path).unwrap();
+    assert_eq!(saved.sessions.len(), 1);
+    assert_eq!(saved.sessions[0].worktree.as_deref(), Some("feat/rpc-wt"));
+    assert_eq!(saved.sessions[0].workdir.as_ref(), Some(&wt_dir));
+
+    // 5. worktree.list now shows main + feat/rpc-wt
+    let list_resp2 = rpc_call(
+        &sock,
+        methods::WORKTREE_LIST,
+        serde_json::json!({ "project": project.id }),
+    )
+    .await;
+    let after_list: muxlane_core::protocol::WorktreeListResult =
+        serde_json::from_value(list_resp2.result.unwrap()).unwrap();
+    assert_eq!(after_list.worktrees.len(), 2);
+    assert!(after_list
+        .worktrees
+        .iter()
+        .any(|wt| !wt.is_main && wt.managed && wt.branch.as_deref() == Some("feat/rpc-wt")));
+
+    // 6. Deleting session preserves the worktree directory and branch
+    let del = srv.delete_agent(&spawned.id).await.unwrap();
+    assert!(del.failed_agents.is_empty());
+    assert!(wt_dir.is_dir(), "worktree must be preserved when session is deleted");
+
+    // 7. Spawning again with the same worktree name reuses the existing worktree
+    let reuse_resp = rpc_call(
+        &sock,
+        methods::AGENT_SPAWN,
+        serde_json::json!({
+            "project": project.id,
+            "agent_type": "shell",
+            "program": "/bin/sh",
+            "args": ["-c", "sleep 30"],
+            "worktree": "feat/rpc-wt",
+        }),
+    )
+    .await;
+    assert!(reuse_resp.error.is_none(), "{:?}", reuse_resp.error);
+    let reused: AgentInstance = serde_json::from_value(reuse_resp.result.unwrap()).unwrap();
+    let _cleanup2 = reused
+        .tmux_session
+        .clone()
+        .map(KillTmuxSessionOnDrop);
+    assert_eq!(reused.worktree.as_deref(), Some("feat/rpc-wt"));
+    assert_eq!(reused.workdir.as_ref(), Some(&wt_dir));
+    let _ = srv.delete_agent(&reused.id).await;
 }

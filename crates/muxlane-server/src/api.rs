@@ -257,6 +257,17 @@ impl MuxlaneServer {
         let agent_type = params
             .agent_type
             .unwrap_or(muxlane_core::model::AgentType::Shell);
+        let resolved_worktree = match params.worktree.as_deref() {
+            Some(spec) => {
+                crate::worktree::resolve_or_prepare_worktree(&project.path, spec).await?
+            }
+            None => None,
+        };
+        let (working_dir, worktree_label, workdir_override) = match resolved_worktree {
+            Some(wt) if !wt.is_main => (wt.workdir.clone(), Some(wt.label), Some(wt.workdir)),
+            Some(wt) => (wt.workdir, None, None),
+            None => (project.path.clone(), None, None),
+        };
         let agent_id = muxlane_core::model::new_id(agent_type.as_str());
         let tmux_name = format!("muxlane-{agent_id}");
         let title = params.preset_name.unwrap_or_else(|| {
@@ -272,12 +283,12 @@ impl MuxlaneServer {
         });
         let mut cfg =
             if agent_type == muxlane_core::model::AgentType::Shell && params.program.is_none() {
-                muxlane_term::LaunchCfg::shell(agent_id.clone(), project.path.clone())
+                muxlane_term::LaunchCfg::shell(agent_id.clone(), working_dir.clone())
             } else {
                 muxlane_term::LaunchCfg {
                     agent: agent_id.clone(),
                     agent_type,
-                    cwd: project.path.clone(),
+                    cwd: working_dir.clone(),
                     env: params.env.unwrap_or_default(),
                     program_override: Some(
                         params
@@ -318,12 +329,14 @@ impl MuxlaneServer {
             status_since: muxlane_core::model::now_secs(),
             seen: true,
             tmux_session: session.tmux_session_name().map(str::to_string),
+            worktree: worktree_label,
+            workdir: workdir_override,
         };
         self.sessions
             .lock()
             .await
             .insert(agent_id.clone(), Arc::clone(&session));
-        let spawn_cwd = project.path.clone();
+        let spawn_cwd = working_dir;
         let spawn_started_secs = instance.status_since;
         self.state
             .write()
@@ -514,6 +527,22 @@ impl MuxlaneServer {
             .context("list presets")
     }
 
+    pub async fn list_worktrees(
+        &self,
+        project: &muxlane_core::model::ProjectId,
+    ) -> anyhow::Result<muxlane_core::protocol::WorktreeListResult> {
+        let path = self
+            .state
+            .read()
+            .await
+            .projects
+            .iter()
+            .find(|item| &item.id == project)
+            .map(|item| item.path.clone())
+            .ok_or_else(|| NoSuchProject(project.clone()))?;
+        Ok(crate::worktree::list_worktrees(&path).await)
+    }
+
     pub async fn mark_seen(&self, agent: &AgentId) {
         if !self.state.write().await.mark_seen(agent).is_empty() {
             self.dirty.bump();
@@ -639,7 +668,22 @@ impl MuxlaneServer {
             .preset_name
             .clone()
             .unwrap_or_else(|| agent_type.as_str().to_string());
-        let working_dir = cwd_override.unwrap_or_else(|| project.path.clone());
+        let (working_dir, worktree_label, workdir_override) = if let Some(dir) = cwd_override {
+            let override_dir = (dir != project.path).then(|| dir.clone());
+            (dir, None, override_dir)
+        } else {
+            let resolved_worktree = match params.worktree.as_deref() {
+                Some(spec) => {
+                    crate::worktree::resolve_or_prepare_worktree(&project.path, spec).await?
+                }
+                None => None,
+            };
+            match resolved_worktree {
+                Some(wt) if !wt.is_main => (wt.workdir.clone(), Some(wt.label), Some(wt.workdir)),
+                Some(wt) => (wt.workdir, None, None),
+                None => (project.path.clone(), None, None),
+            }
+        };
 
         let preset = muxlane_core::builtin_presets(muxlane_term::default_shell_program())
             .into_iter()
@@ -709,6 +753,8 @@ impl MuxlaneServer {
             status_since: muxlane_core::model::now_secs(),
             seen: true,
             tmux_session: None,
+            worktree: worktree_label,
+            workdir: workdir_override,
         };
         self.state
             .write()
@@ -754,13 +800,14 @@ impl MuxlaneServer {
         if !inst.agent_type.supports_chat_bridge() {
             return None;
         }
+        let base_cwd = inst.workdir.clone().unwrap_or_else(|| project.path.clone());
         let runtime = match inst.tmux_session.as_deref() {
             Some(tmux_name) => crate::foreground::sample_pane_runtime(tmux_name).await,
             None => None,
         };
         let (primary_cwd, fallback_cwd, proc_start_secs) = match runtime {
-            Some(info) => (info.cwd, Some(project.path), info.fg_proc_start_secs),
-            None => (project.path, None, None),
+            Some(info) => (info.cwd, Some(base_cwd), info.fg_proc_start_secs),
+            None => (base_cwd, None, None),
         };
         let effective_started = if allow_older_fallback {
             inst.status_since
@@ -810,7 +857,7 @@ impl MuxlaneServer {
                     Some((
                         a.id.clone(),
                         a.agent_type,
-                        project.path.clone(),
+                        a.workdir.clone().unwrap_or_else(|| project.path.clone()),
                         a.tmux_session.clone(),
                         a.status_since,
                     ))
@@ -905,6 +952,7 @@ impl MuxlaneServer {
         let preset = muxlane_core::builtin_presets(muxlane_term::default_shell_program())
             .into_iter()
             .find(|p| p.agent_type == inst.agent_type);
+        let working_dir = inst.workdir.clone().unwrap_or_else(|| project.path.clone());
 
         match target {
             muxlane_core::SessionDriverMode::TerminalPty => {
@@ -926,7 +974,7 @@ impl MuxlaneServer {
                     .or_else(|| {
                         preset
                             .as_ref()
-                            .and_then(|p| p.executable_in(&project.path))
+                            .and_then(|p| p.executable_in(&working_dir))
                             .map(|p| p.display().to_string())
                     })
                     .unwrap_or_else(|| inst.agent_type.program().to_string());
@@ -939,7 +987,7 @@ impl MuxlaneServer {
                 let mut cfg = muxlane_term::LaunchCfg {
                     agent: agent.clone(),
                     agent_type: inst.agent_type,
-                    cwd: project.path.clone(),
+                    cwd: working_dir,
                     env: Vec::new(),
                     program_override: Some(program),
                     args,
@@ -996,7 +1044,7 @@ impl MuxlaneServer {
                     )
                 {
                     resume_ref = muxlane_chat::transcript::discover_pi_session_file(
-                        &project.path,
+                        &working_dir,
                         inst.agent_type == muxlane_core::model::AgentType::Pie,
                         inst.status_since.saturating_sub(3600),
                     )
@@ -1023,7 +1071,7 @@ impl MuxlaneServer {
                 }
 
                 let program = p
-                    .executable_in(&project.path)
+                    .executable_in(&working_dir)
                     .map(|path| path.display().to_string())
                     .unwrap_or_else(|| p.program.clone());
                 let args = p
@@ -1038,7 +1086,7 @@ impl MuxlaneServer {
                             driver_kind,
                             program,
                             args,
-                            cwd: project.path,
+                            cwd: working_dir,
                             env: Vec::new(),
                             provider_session: resume_ref,
                             model: None,
@@ -1086,6 +1134,8 @@ mod tests {
                 status_since: 42,
                 seen: false,
                 tmux_session: Some("muxlane-a".into()),
+                worktree: None,
+                workdir: None,
             },
         );
         MuxlaneServer::new(

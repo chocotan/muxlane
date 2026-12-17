@@ -311,6 +311,8 @@ impl PersistedApp {
                 status_since: muxlane_core::model::now_secs(),
                 seen: true,
                 tmux_session: Some(saved.tmux_session.clone()),
+                worktree: saved.worktree.clone(),
+                workdir: saved.workdir.clone(),
             });
         }
         for saved in &self.chat_sessions {
@@ -341,6 +343,8 @@ impl PersistedApp {
                 status_since: muxlane_core::model::now_secs(),
                 seen: true,
                 tmux_session: None,
+                worktree: saved.worktree.clone(),
+                workdir: saved.workdir.clone(),
             });
         }
         snapshot
@@ -365,6 +369,8 @@ impl PersistedApp {
                         title: agent.title.clone(),
                         title_is_custom: agent.title_is_custom,
                         tmux_session: agent.tmux_session.clone()?,
+                        worktree: agent.worktree.clone(),
+                        workdir: agent.workdir.clone(),
                     })
                 })
                 .collect(),
@@ -500,6 +506,10 @@ pub struct PersistedAgent {
     #[serde(default)]
     pub title_is_custom: bool,
     pub tmux_session: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub worktree: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub workdir: Option<PathBuf>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
@@ -518,6 +528,10 @@ pub struct PersistedChatSession {
     pub provider_session_id: Option<String>,
     #[serde(default)]
     pub provider_session_file: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub worktree: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub workdir: Option<PathBuf>,
 }
 
 #[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq)]
@@ -787,6 +801,8 @@ mod tests {
                     title: "a".into(),
                     title_is_custom: true,
                     tmux_session: "muxlane-a".into(),
+                    worktree: Some("feat/wt".into()),
+                    workdir: Some("/p1/.muxlane-worktrees/feat/wt".into()),
                 },
                 PersistedAgent {
                     agent_id: "orphan".into(),
@@ -795,6 +811,8 @@ mod tests {
                     title: "orphan".into(),
                     title_is_custom: false,
                     tmux_session: "muxlane-orphan".into(),
+                    worktree: None,
+                    workdir: None,
                 },
             ],
             ..Default::default()
@@ -812,6 +830,8 @@ mod tests {
                 status_since: 5,
                 seen: false,
                 tmux_session: Some("muxlane-a".into()),
+                worktree: None,
+                workdir: None,
             }],
             ..Default::default()
         };
@@ -863,6 +883,8 @@ mod tests {
                     status_since: 1,
                     seen: false,
                     tmux_session: Some("muxlane-tmux-agent".into()),
+                    worktree: Some("feat/x".into()),
+                    workdir: Some("/tmp/repo/.muxlane-worktrees/feat/x".into()),
                 },
                 muxlane_core::model::AgentInstance {
                     id: "plain-agent".into(),
@@ -874,6 +896,8 @@ mod tests {
                     status_since: 2,
                     seen: true,
                     tmux_session: None,
+                    worktree: None,
+                    workdir: None,
                 },
             ],
         };
@@ -912,6 +936,8 @@ mod tests {
                 title: "work".into(),
                 title_is_custom: true,
                 tmux_session: "muxlane-tmux-agent".into(),
+                worktree: Some("feat/x".into()),
+                workdir: Some("/tmp/repo/.muxlane-worktrees/feat/x".into()),
             }]
         );
         assert_eq!(app.theme.as_deref(), Some("nord"));
@@ -991,6 +1017,8 @@ mod tests {
             title: "zsh".into(),
             title_is_custom: true,
             tmux_session: "muxlane-a".into(),
+            worktree: None,
+            workdir: None,
         });
         app.window = Some(WindowGeometry {
             x: 10.0,

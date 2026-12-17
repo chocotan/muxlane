@@ -1,5 +1,5 @@
 import React from "react";
-import { Globe, PanelRight, PanelRightClose, Plus, X } from "lucide-react";
+import { GitBranch, Globe, PanelRight, PanelRightClose, Plus, X } from "lucide-react";
 import type { AgentInstance } from "../shared/protocol";
 import type { WebSession } from "../state/webSessions";
 import { WorkingSpinner } from "./WorkingSpinner";
@@ -77,7 +77,12 @@ export const WorkspaceHeader: React.FC<WorkspaceHeaderProps> = ({
             <div
               key={tabId}
               onClick={() => onSelectTab(tabId)}
-              className={`group relative flex max-w-[210px] min-w-[110px] shrink-0 items-center justify-between gap-2 border-r border-line-subtle px-3 text-[12px] transition-colors cursor-pointer ${
+              title={
+                agent.worktree
+                  ? `${agent.title} · worktree: ${agent.worktree}${agent.workdir ? `\n${agent.workdir}` : ""}`
+                  : agent.title
+              }
+              className={`group relative flex max-w-[240px] min-w-[110px] shrink-0 items-center justify-between gap-2 border-r border-line-subtle px-3 text-[12px] transition-colors cursor-pointer ${
                 active
                   ? "bg-tab-active text-ink-strong"
                   : "bg-tab-bar text-ink-muted hover:bg-hover/60 hover:text-ink"
@@ -86,7 +91,7 @@ export const WorkspaceHeader: React.FC<WorkspaceHeaderProps> = ({
               {active && (
                 <span className="pointer-events-none absolute inset-x-0 -bottom-[1px] h-[1px] bg-tab-active" />
               )}
-              <div className="flex min-w-0 items-center gap-2">
+              <div className="flex min-w-0 items-center gap-1.5">
                 {agent.status === "working" ? (
                   <WorkingSpinner />
                 ) : (
@@ -103,6 +108,12 @@ export const WorkspaceHeader: React.FC<WorkspaceHeaderProps> = ({
                   />
                 )}
                 <span className={`truncate ${active ? "font-medium" : ""}`}>{agent.title}</span>
+                {agent.worktree && (
+                  <span className="inline-flex max-w-[80px] shrink-0 items-center gap-0.5 border border-line-subtle bg-canvas/80 px-1 font-mono text-[10px] text-ink-muted">
+                    <GitBranch className="h-2.5 w-2.5 shrink-0" strokeWidth={1.8} />
+                    <span className="truncate">{agent.worktree}</span>
+                  </span>
+                )}
               </div>
               <button
                 type="button"

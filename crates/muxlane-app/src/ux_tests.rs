@@ -39,6 +39,8 @@ mod sidebar_navigation {
             status_since: 0,
             seen: true,
             tmux_session: None,
+            worktree: None,
+            workdir: None,
         }
     }
 
@@ -353,6 +355,8 @@ fn spinner_only_ticks_while_some_agent_is_working() {
         status_since: 0,
         seen: true,
         tmux_session: None,
+        worktree: None,
+        workdir: None,
     };
 
     with_app(|cx, _window, view| {
@@ -903,6 +907,8 @@ fn active_tab_scrolls_into_view_without_resetting_manual_scroll_or_moving_tools(
                             status_since: 0,
                             seen: true,
                             tmux_session: None,
+                            worktree: None,
+                            workdir: None,
                         });
                     app.pane_tree.open_tab(&app.active_pane, id.clone());
                 }
@@ -1272,6 +1278,8 @@ mod remote_stream_pausing {
             status_since: 0,
             seen: true,
             tmux_session: None,
+            worktree: None,
+            workdir: None,
         }
     }
 

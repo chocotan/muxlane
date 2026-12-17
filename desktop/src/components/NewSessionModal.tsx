@@ -1,15 +1,40 @@
 import React, { useEffect, useMemo, useState } from "react";
-import { Globe, MessageSquare, Terminal as TerminalIcon, X } from "lucide-react";
+import { GitBranch, Globe, MessageSquare, Terminal as TerminalIcon, X } from "lucide-react";
 import {
   presetChatDriver,
   type AgentPreset,
   type Project,
   type SessionViewMode,
+  type WorktreeInfo,
+  type WorktreeListResult,
 } from "../shared/protocol";
 import { orderPresetsPiFirst } from "../shared/timeline";
 import { normalizeWebUrl } from "../state/webSessions";
 
 const PRESET_CUSTOM_WEB = "__muxlane_web_url__";
+
+function looksLikeExplicitPath(spec: string): boolean {
+  return (
+    spec === "~" ||
+    spec.startsWith("~/") ||
+    spec.startsWith("/") ||
+    spec === "." ||
+    spec === ".." ||
+    spec.startsWith("./") ||
+    spec.startsWith("../")
+  );
+}
+
+function matchExistingWorktree(
+  spec: string,
+  worktrees: WorktreeInfo[],
+): WorktreeInfo | undefined {
+  const trimmed = spec.trim();
+  if (!trimmed) return undefined;
+  return worktrees.find(
+    (wt) => wt.branch === trimmed || wt.path === trimmed || (!wt.branch && wt.name === trimmed),
+  );
+}
 
 interface NewSessionModalProps {
   open: boolean;
@@ -17,13 +42,16 @@ interface NewSessionModalProps {
   initialProjectId: string | null;
   defaultSurface: SessionViewMode;
   presetsByProject: Record<string, AgentPreset[]>;
+  worktreesByProject: Record<string, WorktreeListResult>;
   onLoadPresets: (projectId: string) => Promise<AgentPreset[]>;
+  onLoadWorktrees: (projectId: string) => Promise<WorktreeListResult>;
   onClose: () => void;
   onSpawn: (opts: {
     projectId: string;
     preset: AgentPreset;
     surface: SessionViewMode;
     initialPrompt?: string;
+    worktree?: string;
   }) => Promise<unknown>;
   onCreateWebSession: (opts: { projectId: string; url: string; title?: string }) => unknown;
 }
@@ -34,7 +62,9 @@ export const NewSessionModal: React.FC<NewSessionModalProps> = ({
   initialProjectId,
   defaultSurface,
   presetsByProject,
+  worktreesByProject,
   onLoadPresets,
+  onLoadWorktrees,
   onClose,
   onSpawn,
   onCreateWebSession,
@@ -44,6 +74,7 @@ export const NewSessionModal: React.FC<NewSessionModalProps> = ({
   const [surface, setSurface] = useState<SessionViewMode>(
     defaultSurface === "terminal" ? "terminal" : "chat",
   );
+  const [worktree, setWorktree] = useState("");
   const [initialPrompt, setInitialPrompt] = useState("");
   const [webUrl, setWebUrl] = useState("");
   const [webTitle, setWebTitle] = useState("");
@@ -57,6 +88,7 @@ export const NewSessionModal: React.FC<NewSessionModalProps> = ({
     setProjectId(pid);
     setSelectedPresetId("");
     setSurface(defaultSurface === "terminal" ? "terminal" : "chat");
+    setWorktree("");
     setInitialPrompt("");
     setWebUrl("");
     setWebTitle("");
@@ -73,9 +105,19 @@ export const NewSessionModal: React.FC<NewSessionModalProps> = ({
     if (!open || !projectId) return;
     setLoadingPresets(true);
     void onLoadPresets(projectId).finally(() => setLoadingPresets(false));
-  }, [onLoadPresets, open, projectId]);
+    void onLoadWorktrees(projectId);
+  }, [onLoadPresets, onLoadWorktrees, open, projectId]);
 
   const presets = presetsByProject[projectId] ?? [];
+  const worktreeList = worktreesByProject[projectId];
+  const existingWorktrees = worktreeList?.worktrees ?? [];
+  const mainWorktree = existingWorktrees.find((wt) => wt.is_main);
+  const linkedWorktrees = existingWorktrees.filter((wt) => !wt.is_main);
+  const trimmedWorktree = worktree.trim();
+  const matchedWorktree = useMemo(
+    () => matchExistingWorktree(trimmedWorktree, existingWorktrees),
+    [existingWorktrees, trimmedWorktree],
+  );
   const { agents, shell } = useMemo(() => orderPresetsPiFirst(presets), [presets]);
   const allOrdered = useMemo(() => (shell ? [...agents, shell] : agents), [agents, shell]);
 
@@ -138,8 +180,11 @@ export const NewSessionModal: React.FC<NewSessionModalProps> = ({
               ? "terminal"
               : "chat",
         initialPrompt: initialPrompt.trim() || undefined,
+        worktree: trimmedWorktree || undefined,
       });
       onClose();
+    } catch (err) {
+      setFormError((err as Error).message || "启动会话失败");
     } finally {
       setSpawning(false);
     }
@@ -166,7 +211,7 @@ export const NewSessionModal: React.FC<NewSessionModalProps> = ({
           </button>
         </div>
 
-        <div className="space-y-4 p-4">
+        <div className="max-h-[calc(90vh-100px)] space-y-4 overflow-y-auto p-4">
           {/* Project select */}
           <div>
             <label className="mb-1.5 block text-[11.5px] text-ink-muted">目标项目</label>
@@ -174,6 +219,7 @@ export const NewSessionModal: React.FC<NewSessionModalProps> = ({
               value={projectId}
               onChange={(e) => {
                 setFormError(null);
+                setWorktree("");
                 setProjectId(e.target.value);
               }}
               className="h-9 w-full border border-line bg-canvas px-3 text-[13px] text-ink-strong focus:border-line-strong focus:outline-none"
@@ -185,6 +231,111 @@ export const NewSessionModal: React.FC<NewSessionModalProps> = ({
               ))}
             </select>
           </div>
+
+          {/* Optional Git Worktree */}
+          {!isCustomWeb && (
+            <div>
+              <div className="mb-1.5 flex items-center justify-between gap-2">
+                <label className="flex items-center gap-1 text-[11.5px] text-ink-muted">
+                  <GitBranch className="h-3 w-3 shrink-0" strokeWidth={1.8} />
+                  <span>Git Worktree（可选）</span>
+                </label>
+                <span className="font-mono text-[10.5px] text-ink-muted">
+                  {worktreeList?.is_git_repo
+                    ? "留空使用主目录"
+                    : worktreeList
+                      ? "非 Git 仓库"
+                      : "留空使用主目录"}
+                </span>
+              </div>
+              <div className="relative flex items-center">
+                <input
+                  value={worktree}
+                  onChange={(e) => {
+                    setFormError(null);
+                    setWorktree(e.target.value);
+                  }}
+                  onKeyDown={(e) => {
+                    if (e.key === "Enter") {
+                      e.preventDefault();
+                      void handleLaunch();
+                    }
+                  }}
+                  placeholder="例如 feat/login（不存在则自动创建，也可填已有路径）"
+                  className="h-9 w-full border border-line bg-canvas pl-3 pr-8 font-mono text-[12.5px] text-ink-strong placeholder:text-ink-muted focus:border-line-strong focus:outline-none select-text"
+                />
+                {worktree && (
+                  <button
+                    type="button"
+                    aria-label="清空 worktree"
+                    onClick={() => {
+                      setFormError(null);
+                      setWorktree("");
+                    }}
+                    className="absolute right-1.5 flex h-6 w-6 items-center justify-center text-ink-muted hover:bg-hover hover:text-ink-strong transition-colors cursor-pointer"
+                  >
+                    <X className="h-3.5 w-3.5" />
+                  </button>
+                )}
+              </div>
+
+              {worktreeList?.is_git_repo && existingWorktrees.length > 0 && (
+                <div className="mt-1.5 flex flex-wrap items-center gap-1">
+                  <button
+                    type="button"
+                    onClick={() => {
+                      setFormError(null);
+                      setWorktree("");
+                    }}
+                    title={mainWorktree?.path}
+                    className={`border px-2 py-0.5 font-mono text-[11px] transition-colors cursor-pointer ${
+                      !trimmedWorktree
+                        ? "border-line-strong bg-active font-medium text-ink-strong"
+                        : "border-line-subtle bg-canvas text-ink-muted hover:border-line hover:bg-hover hover:text-ink"
+                    }`}
+                  >
+                    主目录{mainWorktree?.branch ? ` (${mainWorktree.branch})` : ""}
+                  </button>
+                  {linkedWorktrees.map((wt) => {
+                    const value = wt.branch || wt.path;
+                    const selected =
+                      trimmedWorktree === value || trimmedWorktree === wt.path;
+                    return (
+                      <button
+                        key={wt.path}
+                        type="button"
+                        title={wt.path}
+                        onClick={() => {
+                          setFormError(null);
+                          setWorktree(value);
+                        }}
+                        className={`flex max-w-[200px] items-center gap-1 border px-2 py-0.5 font-mono text-[11px] transition-colors cursor-pointer ${
+                          selected
+                            ? "border-line-strong bg-active font-medium text-ink-strong"
+                            : "border-line-subtle bg-canvas text-ink-2 hover:border-line hover:bg-hover hover:text-ink"
+                        }`}
+                      >
+                        <GitBranch className="h-2.5 w-2.5 shrink-0 text-ink-muted" />
+                        <span className="truncate">{wt.name}</span>
+                      </button>
+                    );
+                  })}
+                </div>
+              )}
+
+              {trimmedWorktree && (
+                <div className="mt-1.5 truncate font-mono text-[10.5px] text-ink-muted">
+                  {matchedWorktree
+                    ? `将复用已有 worktree：${matchedWorktree.path}`
+                    : looksLikeExplicitPath(trimmedWorktree)
+                      ? `将使用已有目录：${trimmedWorktree}`
+                      : worktreeList?.is_git_repo
+                        ? `将创建或复用 .muxlane-worktrees/${trimmedWorktree}`
+                        : "当前项目目录不是 Git 仓库，请留空或填写已有目录路径"}
+                </div>
+              )}
+            </div>
+          )}
 
           {/* Agent / Shell presets */}
           <div>

@@ -4,6 +4,7 @@ import {
   ChevronDown,
   ChevronRight,
   FolderPlus,
+  GitBranch,
   Globe,
   Pencil,
   Plus,
@@ -194,7 +195,8 @@ export const Sidebar: React.FC<SidebarProps> = ({
               }
               return (
                 item.agent.title.toLowerCase().includes(normalizedQuery) ||
-                agentTypeLabel(item.agent.agent_type).toLowerCase().includes(normalizedQuery)
+                agentTypeLabel(item.agent.agent_type).toLowerCase().includes(normalizedQuery) ||
+                (item.agent.worktree?.toLowerCase().includes(normalizedQuery) ?? false)
               );
             });
         return { project, items: matchingItems, projectMatch };
@@ -340,6 +342,11 @@ export const Sidebar: React.FC<SidebarProps> = ({
                 clearDragState();
               }}
               onClick={() => onSelectTab(item.id)}
+              title={
+                item.kind === "agent" && item.agent.worktree
+                  ? `${title} · worktree: ${item.agent.worktree}${item.agent.workdir ? `\n${item.agent.workdir}` : ""}`
+                  : title
+              }
               className={`group relative flex h-7 items-center justify-between gap-2 px-2 transition-colors cursor-pointer ${
                 isDraggingThisSession ? "opacity-45" : ""
               } ${
@@ -396,7 +403,16 @@ export const Sidebar: React.FC<SidebarProps> = ({
 
               {editingId !== item.id && (
                 <>
-                  <div className="flex shrink-0 items-center gap-1.5">
+                  <div className="flex min-w-0 shrink-0 items-center gap-1.5">
+                    {item.kind === "agent" && item.agent.worktree && (
+                      <span
+                        className="inline-flex max-w-[78px] items-center gap-0.5 border border-line-subtle bg-canvas px-1 font-mono text-[9.5px] text-ink-muted"
+                        title={item.agent.workdir || item.agent.worktree}
+                      >
+                        <GitBranch className="h-2.5 w-2.5 shrink-0" strokeWidth={1.8} />
+                        <span className="truncate">{item.agent.worktree}</span>
+                      </span>
+                    )}
                     {unread && (
                       <span className="h-1.5 w-1.5 bg-unread" title="有未读更新" />
                     )}

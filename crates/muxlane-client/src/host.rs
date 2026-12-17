@@ -814,6 +814,17 @@ impl RemoteHost {
         result
     }
 
+    pub async fn list_worktrees(
+        &self,
+        project: &muxlane_core::model::ProjectId,
+    ) -> anyhow::Result<muxlane_core::protocol::WorktreeListResult> {
+        let mut rpc = self.rpc().await?;
+        let result =
+            crate::list_worktrees(rpc.as_mut().expect("RPC initialized"), project).await;
+        self.handle_rpc_result(&mut rpc, &result);
+        result
+    }
+
     pub fn machine_id(&self) -> Option<String> {
         self.machine_id.read().ok().and_then(|value| value.clone())
     }

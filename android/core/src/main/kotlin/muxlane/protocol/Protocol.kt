@@ -22,6 +22,7 @@ object Methods {
     const val PAIR_BEGIN = "pair.begin"
     const val E2EE_UPGRADE = "e2ee.upgrade"
     const val PRESET_LIST = "preset.list"
+    const val WORKTREE_LIST = "worktree.list"
     const val CHAT_SPAWN = "chat.spawn"
     const val CHAT_LIST = "chat.list"
     const val CHAT_HISTORY = "chat.history"
@@ -57,6 +58,7 @@ object Features {
     const val CHAT_APPROVAL = "chat.approval"
     const val E2EE = "e2ee"
     const val BOTS = "bots"
+    const val WORKTREE = "worktree"
 }
 
 val muxlaneJson = Json {
@@ -172,6 +174,8 @@ data class AgentInstance(
     @SerialName("status_since") val statusSince: Long = 0,
     val seen: Boolean = true,
     @SerialName("tmux_session") val tmuxSession: String? = null,
+    val worktree: String? = null,
+    val workdir: String? = null,
 )
 
 @Serializable
@@ -252,6 +256,28 @@ data class AgentSpawnParams(
     val program: String? = null,
     val args: List<String>? = null,
     @SerialName("preset_name") val presetName: String? = null,
+    val worktree: String? = null,
+)
+
+@Serializable
+data class WorktreeListParams(
+    val project: String,
+)
+
+@Serializable
+data class WorktreeInfo(
+    val path: String,
+    val branch: String? = null,
+    val name: String,
+    val head: String? = null,
+    @SerialName("is_main") val isMain: Boolean = false,
+    val managed: Boolean = false,
+)
+
+@Serializable
+data class WorktreeListResult(
+    @SerialName("is_git_repo") val isGitRepo: Boolean = false,
+    val worktrees: List<WorktreeInfo> = emptyList(),
 )
 
 fun encodeFrame(value: Any): String = when (value) {

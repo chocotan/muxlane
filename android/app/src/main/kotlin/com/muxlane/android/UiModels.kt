@@ -220,7 +220,8 @@ internal fun buildAgentListProjection(
         val matchesQuery = needle.isEmpty() ||
             row.agent.title.lowercase().contains(needle) ||
             row.projectName.lowercase().contains(needle) ||
-            row.driverLabel.lowercase().contains(needle)
+            row.driverLabel.lowercase().contains(needle) ||
+            (row.agent.worktree?.lowercase()?.contains(needle) == true)
         matchesNeeds && matchesQuery
     }.sortedWith(
         compareBy<AgentListRowModel>(
@@ -309,7 +310,8 @@ internal fun filterProjectsAndAgents(
                 !agent.seen
             val matchesText = projectMatches ||
                 agent.title.lowercase().contains(needle) ||
-                agent.agentType.name.lowercase().contains(needle)
+                agent.agentType.name.lowercase().contains(needle) ||
+                (agent.worktree?.lowercase()?.contains(needle) == true)
             matchesNeeds && matchesText
         }.sortedWith(compareBy({ statusPriority(it.status) }, { -it.statusSince }))
 

@@ -65,6 +65,7 @@ import muxlane.protocol.TermResizeParams
 import muxlane.protocol.TermResyncEvent
 import muxlane.protocol.TermSubscribeParams
 import muxlane.protocol.TermSubscribeResult
+import muxlane.protocol.WorktreeListResult
 import muxlane.protocol.b64Decode
 import muxlane.protocol.b64Encode
 import muxlane.protocol.encodeParams
@@ -104,6 +105,7 @@ data class UiState(
     val bots: List<BotDefinitionSummary> = emptyList(),
     val botRuns: List<BotRunRecord> = emptyList(),
     val presets: List<AgentPreset> = emptyList(),
+    val worktrees: WorktreeListResult? = null,
     val spawnProject: String? = null,
     val confirmDelete: String? = null,
     val confirmRemoveHost: String? = null,
@@ -305,6 +307,7 @@ class MuxlaneSession(private val app: Application) {
                 chatTimelines = emptyMap(),
                 globalApprovals = emptyList(),
                 presets = emptyList(),
+                worktrees = null,
                 spawnProject = null,
                 error = null,
             )
@@ -707,12 +710,24 @@ class MuxlaneSession(private val app: Application) {
                 kotlinx.serialization.builtins.ListSerializer(AgentPreset.serializer()),
                 response.result ?: error(response.error?.message ?: "无法加载终端预设"),
             )
-            _state.value = _state.value.copy(presets = presets, spawnProject = project, error = null)
+            val worktrees = runCatching {
+                val wtResp = client.call(Methods.WORKTREE_LIST, obj("project" to project))
+                wtResp.result?.let {
+                    muxlaneJson.decodeFromJsonElement(WorktreeListResult.serializer(), it)
+                }
+            }.getOrNull()
+            _state.value = _state.value.copy(
+                presets = presets,
+                worktrees = worktrees,
+                spawnProject = project,
+                error = null,
+            )
         }
     }
 
-    fun spawn(preset: AgentPreset) {
+    fun spawn(preset: AgentPreset, worktree: String? = null) {
         val project = _state.value.spawnProject ?: return
+        val normalizedWorktree = worktree?.trim()?.takeIf { it.isNotEmpty() }
         rpc {
             val response = client.call(
                 Methods.AGENT_SPAWN,
@@ -724,6 +739,7 @@ class MuxlaneSession(private val app: Application) {
                         program = preset.program.takeIf { preset.id != "shell" },
                         args = preset.args,
                         presetName = preset.label,
+                        worktree = normalizedWorktree,
                     ),
                 ),
             )
@@ -734,6 +750,7 @@ class MuxlaneSession(private val app: Application) {
             _state.value = _state.value.copy(
                 spawnProject = null,
                 presets = emptyList(),
+                worktrees = null,
                 projectCollapsedOverrides = _state.value.projectCollapsedOverrides - project,
                 error = null,
             )
@@ -742,14 +759,15 @@ class MuxlaneSession(private val app: Application) {
         }
     }
 
-    fun spawnChat(preset: AgentPreset, initialPrompt: String? = null) {
+    fun spawnChat(preset: AgentPreset, initialPrompt: String? = null, worktree: String? = null) {
         val project = _state.value.spawnProject ?: return
         val driver = presetChatDriver(preset.agentType)
         if (driver == null) {
-            spawn(preset)
+            spawn(preset, worktree = worktree)
             return
         }
         val prompt = initialPrompt?.trim()?.takeIf { it.isNotEmpty() }
+        val normalizedWorktree = worktree?.trim()?.takeIf { it.isNotEmpty() }
         rpc {
             val response = client.call(
                 Methods.CHAT_SPAWN,
@@ -763,6 +781,7 @@ class MuxlaneSession(private val app: Application) {
                         presetName = preset.label,
                         driver = driver,
                         initialPrompt = prompt,
+                        worktree = normalizedWorktree,
                     ),
                 ),
             )
@@ -773,6 +792,7 @@ class MuxlaneSession(private val app: Application) {
             _state.value = _state.value.copy(
                 spawnProject = null,
                 presets = emptyList(),
+                worktrees = null,
                 projectCollapsedOverrides = _state.value.projectCollapsedOverrides - project,
                 error = null,
             )
@@ -783,7 +803,7 @@ class MuxlaneSession(private val app: Application) {
     }
 
     fun closeSpawn() {
-        _state.value = _state.value.copy(spawnProject = null, presets = emptyList())
+        _state.value = _state.value.copy(spawnProject = null, presets = emptyList(), worktrees = null)
     }
 
     fun requestDelete(agent: String) {
@@ -1227,8 +1247,9 @@ class MuxlaneViewModel(app: Application) : AndroidViewModel(app) {
     fun resize(cols: Int, rows: Int) = session.resize(cols, rows)
     fun clearTerminal() = session.clearTerminal()
     fun loadPresets(project: String) = session.loadPresets(project)
-    fun spawn(preset: AgentPreset) = session.spawn(preset)
-    fun spawnChat(preset: AgentPreset, initialPrompt: String? = null) = session.spawnChat(preset, initialPrompt)
+    fun spawn(preset: AgentPreset, worktree: String? = null) = session.spawn(preset, worktree)
+    fun spawnChat(preset: AgentPreset, initialPrompt: String? = null, worktree: String? = null) =
+        session.spawnChat(preset, initialPrompt, worktree)
     fun closeSpawn() = session.closeSpawn()
     fun requestDelete(agent: String) = session.requestDelete(agent)
     fun cancelDelete() = session.cancelDelete()

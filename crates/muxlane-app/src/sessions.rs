@@ -1120,6 +1120,7 @@ pub(crate) fn local_preset_params(
         args: Some(preset.args.clone()),
         env: Some(preset.env.clone().into_iter().collect()),
         preset_name: Some(preset.label.clone()),
+        worktree: None,
     }
 }
 
@@ -1140,6 +1141,8 @@ mod tests {
                 status_since: 0,
                 seen: true,
                 tmux_session: Some(format!("muxlane-{id}")),
+                worktree: None,
+                workdir: None,
             }],
             ..Default::default()
         }

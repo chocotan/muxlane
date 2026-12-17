@@ -143,6 +143,10 @@ internal fun SessionWorkspace(
                 title = agent?.title ?: agentId,
                 subtitle = buildString {
                     append(project?.displayName() ?: agent?.project.orEmpty())
+                    agent?.worktree?.takeIf { it.isNotBlank() }?.let { wt ->
+                        if (isNotEmpty()) append(" · ")
+                        append(wt)
+                    }
                     if (!agent?.project.isNullOrBlank()) append(" · ")
                     append(
                         driverBadgeLabel(
@@ -300,6 +304,8 @@ internal fun SessionWorkspace(
             agentTitle = agent?.title ?: agentId,
             projectName = project?.displayName() ?: agent?.project.orEmpty(),
             projectPath = project?.path.orEmpty(),
+            worktree = agent?.worktree,
+            workdir = agent?.workdir,
             driverLabel = driverBadgeLabel(agent?.agentType ?: muxlane.protocol.AgentType.UNKNOWN, chatMeta?.driver),
             modelName = chatMeta?.currentModel?.let { "${it.name.ifBlank { it.id }} (${it.provider})" },
             thinkingLevel = chatMeta?.thinkingLevel,
@@ -663,8 +669,14 @@ internal fun NewTabSheet(
         allAgentPresets.filter { presetChatDriver(it.agentType) != null }
     }
     var surface by remember(projectId) { mutableStateOf(NewTabSurface.CHAT) }
+    var worktree by remember(projectId) { mutableStateOf("") }
     var initialPrompt by remember(projectId) { mutableStateOf("") }
     val visiblePresets = if (surface == NewTabSurface.CHAT) chatAgentPresets else allAgentPresets
+    val worktreeResult = state.worktrees
+    val existingWorktrees = worktreeResult?.worktrees.orEmpty()
+    val mainWorktree = existingWorktrees.firstOrNull { it.isMain }
+    val linkedWorktrees = existingWorktrees.filterNot { it.isMain }
+    val trimmedWorktree = worktree.trim()
 
     MuxSheetFrame(
         onDismiss = model::closeSpawn,
@@ -708,6 +720,115 @@ internal fun NewTabSheet(
                 onSelect = { surface = it },
                 modifier = Modifier.fillMaxWidth(),
             )
+
+            Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
+                Row(
+                    Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.SpaceBetween,
+                    verticalAlignment = Alignment.CenterVertically,
+                ) {
+                    Text("Git Worktree（可选）", style = MaterialTheme.typography.labelSmall, color = MuxFg2)
+                    Text(
+                        if (worktreeResult != null && !worktreeResult.isGitRepo) "非 Git 仓库" else "留空用主目录",
+                        style = MaterialTheme.typography.labelSmall,
+                        color = MuxFg2,
+                        fontFamily = MonoFamily,
+                    )
+                }
+                Row(
+                    Modifier
+                        .fillMaxWidth()
+                        .background(MuxBg0, Square)
+                        .border(BorderStroke(1.dp, MuxControlLine), Square)
+                        .padding(horizontal = 10.dp, vertical = 8.dp),
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(6.dp),
+                ) {
+                    Box(Modifier.weight(1f), contentAlignment = Alignment.CenterStart) {
+                        if (worktree.isEmpty()) {
+                            Text(
+                                "例如 feat/login（不存在则自动创建）",
+                                style = MaterialTheme.typography.bodySmall,
+                                color = MuxFg2,
+                                maxLines = 1,
+                                overflow = TextOverflow.Ellipsis,
+                            )
+                        }
+                        BasicTextField(
+                            value = worktree,
+                            onValueChange = { worktree = it },
+                            singleLine = true,
+                            textStyle = MaterialTheme.typography.bodySmall.copy(
+                                color = MuxFg0,
+                                fontFamily = MonoFamily,
+                            ),
+                            cursorBrush = SolidColor(MuxCobalt),
+                            modifier = Modifier.fillMaxWidth(),
+                        )
+                    }
+                    if (worktree.isNotEmpty()) {
+                        Icon(
+                            Icons.Outlined.Close,
+                            contentDescription = "清空 worktree",
+                            tint = MuxFg2,
+                            modifier = Modifier
+                                .size(15.dp)
+                                .clickable { worktree = "" },
+                        )
+                    }
+                }
+                if (worktreeResult?.isGitRepo == true && existingWorktrees.isNotEmpty()) {
+                    Row(
+                        Modifier.fillMaxWidth().horizontalScroll(rememberScrollState()),
+                        horizontalArrangement = Arrangement.spacedBy(6.dp),
+                    ) {
+                        val mainSelected = trimmedWorktree.isEmpty()
+                        Box(
+                            Modifier
+                                .background(if (mainSelected) MuxAccentBg else MuxBg0, Square)
+                                .border(
+                                    BorderStroke(1.dp, if (mainSelected) MuxCobalt else MuxControlLine),
+                                    Square,
+                                )
+                                .clickable { worktree = "" }
+                                .padding(horizontal = 8.dp, vertical = 4.dp),
+                        ) {
+                            Text(
+                                buildString {
+                                    append("主目录")
+                                    mainWorktree?.branch?.takeIf { it.isNotBlank() }?.let { append(" ($it)") }
+                                },
+                                style = MaterialTheme.typography.labelSmall,
+                                color = if (mainSelected) MuxCobalt else MuxFg1,
+                                fontFamily = MonoFamily,
+                            )
+                        }
+                        linkedWorktrees.forEach { wt ->
+                            val value = wt.branch?.takeIf { it.isNotBlank() } ?: wt.path
+                            val selected = trimmedWorktree == value || trimmedWorktree == wt.path
+                            Box(
+                                Modifier
+                                    .background(if (selected) MuxAccentBg else MuxBg0, Square)
+                                    .border(
+                                        BorderStroke(1.dp, if (selected) MuxCobalt else MuxControlLine),
+                                        Square,
+                                    )
+                                    .clickable { worktree = value }
+                                    .padding(horizontal = 8.dp, vertical = 4.dp),
+                            ) {
+                                Text(
+                                    wt.name,
+                                    style = MaterialTheme.typography.labelSmall,
+                                    color = if (selected) MuxCobalt else MuxFg1,
+                                    fontFamily = MonoFamily,
+                                    maxLines = 1,
+                                    overflow = TextOverflow.Ellipsis,
+                                )
+                            }
+                        }
+                    }
+                }
+            }
 
             if (surface == NewTabSurface.CHAT) {
                 Column(verticalArrangement = Arrangement.spacedBy(4.dp)) {
@@ -757,13 +878,15 @@ internal fun NewTabSheet(
                                     preset = preset,
                                     surface = surface,
                                     onClick = {
+                                        val wt = trimmedWorktree.ifEmpty { null }
                                         if (surface == NewTabSurface.CHAT) {
                                             model.spawnChat(
                                                 preset,
                                                 initialPrompt = initialPrompt.trim().ifEmpty { null },
+                                                worktree = wt,
                                             )
                                         } else {
-                                            model.spawn(preset)
+                                            model.spawn(preset, worktree = wt)
                                         }
                                     },
                                     modifier = Modifier.weight(1f),
@@ -779,7 +902,7 @@ internal fun NewTabSheet(
                 shellPreset?.let { shell ->
                     HorizontalDivider(color = MuxLine)
                     OutlinedButton(
-                        onClick = { model.spawn(shell) },
+                        onClick = { model.spawn(shell, worktree = trimmedWorktree.ifEmpty { null }) },
                         shape = Square,
                         border = BorderStroke(1.dp, MuxControlLine),
                         contentPadding = PaddingValues(vertical = 10.dp),
@@ -1087,6 +1210,8 @@ private fun SessionDetailsSheet(
     agentTitle: String,
     projectName: String,
     projectPath: String,
+    worktree: String?,
+    workdir: String?,
     driverLabel: String,
     modelName: String?,
     thinkingLevel: String?,
@@ -1100,7 +1225,11 @@ private fun SessionDetailsSheet(
     ) {
         Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
             DetailMetaRow("驱动引擎", driverLabel)
-            if (projectPath.isNotBlank()) DetailMetaRow("工作目录", projectPath)
+            worktree?.takeIf { it.isNotBlank() }?.let { DetailMetaRow("Worktree", it) }
+            workdir?.takeIf { it.isNotBlank() }?.let { DetailMetaRow("工作目录", it) }
+            if (projectPath.isNotBlank()) {
+                DetailMetaRow(if (!workdir.isNullOrBlank()) "项目目录" else "工作目录", projectPath)
+            }
             modelName?.let { DetailMetaRow("当前模型", it) }
             thinkingLevel?.let { DetailMetaRow("思考强度", it) }
             DetailMetaRow(

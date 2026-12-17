@@ -481,6 +481,8 @@ mod tests {
                 status_since: 0,
                 seen: true,
                 tmux_session: None,
+                worktree: None,
+                workdir: None,
             },
         );
         let report = AgentReportParams {
@@ -562,6 +564,8 @@ mod tests {
                 status_since: 0,
                 seen: true,
                 tmux_session: None,
+                worktree: None,
+                workdir: None,
             },
         );
         let mut foreground = crate::foreground::ShellForeground {
@@ -671,6 +675,8 @@ mod tests {
             status_since: 0,
             seen: true,
             tmux_session: None,
+            worktree: None,
+            workdir: None,
         });
         for agent_type in [AgentType::Pi, AgentType::Shell, AgentType::Codex] {
             assert!(state.observe_foreground(
@@ -735,6 +741,8 @@ mod tests {
                     status_since: 0,
                     seen: true,
                     tmux_session: None,
+                    worktree: None,
+                    workdir: None,
                 },
             );
             let report = AgentReportParams {
@@ -810,6 +818,8 @@ mod tests {
                     status_since: 0,
                     seen: true,
                     tmux_session: None,
+                    worktree: None,
+                    workdir: None,
                 },
             );
         }
@@ -845,6 +855,8 @@ mod tests {
                 status_since: 0,
                 seen: true,
                 tmux_session: None,
+                worktree: None,
+                workdir: None,
             },
         );
         st.apply_status(&agent, AgentStatus::Done, None);
@@ -937,6 +949,8 @@ mod tests {
             status_since: 0,
             seen: true,
             tmux_session: None,
+            worktree: None,
+            workdir: None,
         });
         let input = muxlane_core::detect::ScreenInput {
             bottom_lines: vec!["Do you want to proceed?".into(), "❯ 1. Yes".into()],

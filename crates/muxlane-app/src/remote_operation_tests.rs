@@ -75,6 +75,8 @@ fn remote_mark_seen_and_rename_write_through_and_survive_client_restart() {
                 status_since: 10,
                 seen: false,
                 tmux_session: None,
+                worktree: None,
+                workdir: None,
             },
         );
     });
@@ -254,6 +256,8 @@ fn remote_forget_then_late_spawn_success_does_not_restore_layout() {
             status_since: 0,
             seen: true,
             tmux_session: None,
+            worktree: None,
+            workdir: None,
         };
         write_frame(
             &mut write,
@@ -362,6 +366,8 @@ fn remote_spawn_and_delete_from_gpui_without_tokio_context() {
         status_since: 0,
         seen: true,
         tmux_session: None,
+        worktree: None,
+        workdir: None,
     };
     let response_agent = agent.clone();
     let peer = runtime.spawn(async move {

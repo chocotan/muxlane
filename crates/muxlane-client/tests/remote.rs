@@ -48,6 +48,8 @@ async fn remote_host_connects_and_receives_events() {
         status_since: muxlane_core::model::now_secs(),
         seen: true,
         tmux_session: None,
+        worktree: None,
+        workdir: None,
     };
     let proj = Project {
         id: "p1".into(),
@@ -133,6 +135,8 @@ async fn remote_host_connects_and_receives_events() {
         status_since: muxlane_core::model::now_secs(),
         seen: true,
         tmux_session: None,
+        worktree: None,
+        workdir: None,
     };
     let _second_id = second.id.clone();
     state.write().await.fixture_push(

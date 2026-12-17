@@ -465,6 +465,7 @@ data class ChatSpawnParams(
     @SerialName("initial_prompt") val initialPrompt: String? = null,
     val model: String? = null,
     @SerialName("thinking_level") val thinkingLevel: String? = null,
+    val worktree: String? = null,
 )
 
 @Serializable

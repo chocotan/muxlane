@@ -80,6 +80,8 @@ async fn desktop_pairs_and_connects_over_relay() {
             status_since: muxlane_core::model::now_secs(),
             seen: true,
             tmux_session: None,
+            worktree: None,
+            workdir: None,
         },
     );
 

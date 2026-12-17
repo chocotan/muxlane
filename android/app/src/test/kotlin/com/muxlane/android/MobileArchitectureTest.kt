@@ -154,4 +154,34 @@ class MobileArchitectureTest {
         assertTrue(!isProjectCollapsedByDefault("p_empty", 0, mapOf("p_empty" to true), searching = true))
         assertTrue(!UiState().emptyProjectsExpanded)
     }
+
+    @Test
+    fun searchFiltersMatchAgentWorktreeNames() {
+        val projects = listOf(Project(id = "p1", name = "muxlane", path = "/repo/muxlane", branch = "main"))
+        val agents = listOf(
+            AgentInstance(
+                id = "a1",
+                project = "p1",
+                agentType = AgentType.PI,
+                title = "Pi",
+                worktree = "feat/login",
+                workdir = "/repo/muxlane/.muxlane-worktrees/feat/login",
+            ),
+            AgentInstance(
+                id = "a2",
+                project = "p1",
+                agentType = AgentType.SHELL,
+                title = "Shell",
+            ),
+        )
+        val (filteredProjects, filteredAgents) = filterProjectsAndAgents(
+            projects = projects,
+            agents = agents,
+            query = "feat/login",
+            needsYouOnly = false,
+            approvals = emptyList(),
+        )
+        assertEquals(1, filteredProjects.size)
+        assertEquals(listOf("a1"), filteredAgents["p1"]?.map { it.id })
+    }
 }

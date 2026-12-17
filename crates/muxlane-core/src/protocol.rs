@@ -185,6 +185,7 @@ pub mod error_codes {
     pub const CREATE_DIRECTORY_FAILED: &str = "create_directory_failed";
     pub const INVALID_PATH: &str = "invalid_path";
     pub const PERSISTENCE_FAILED: &str = "persistence_failed";
+    pub const WORKTREE_FAILED: &str = "worktree_failed";
 }
 
 /// 事件名常量
@@ -224,6 +225,7 @@ pub mod features {
     pub const CHAT_APPROVAL: &str = "chat.approval";
     pub const E2EE: &str = "e2ee";
     pub const BOTS: &str = "bots";
+    pub const WORKTREE: &str = "worktree";
 }
 /// 方法名常量
 pub mod methods {
@@ -244,6 +246,7 @@ pub mod methods {
     pub const PAIR_BEGIN: &str = "pair.begin";
     pub const E2EE_UPGRADE: &str = "e2ee.upgrade";
     pub const PRESET_LIST: &str = "preset.list";
+    pub const WORKTREE_LIST: &str = "worktree.list";
     pub const CHAT_SPAWN: &str = "chat.spawn";
     pub const CHAT_LIST: &str = "chat.list";
     pub const CHAT_HISTORY: &str = "chat.history";
@@ -543,6 +546,8 @@ pub struct AgentSpawnParams {
     pub env: Option<Vec<(String, String)>>,
     #[serde(default)]
     pub preset_name: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub worktree: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -613,6 +618,33 @@ pub struct PresetListParams {
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct WorktreeListParams {
+    pub project: ProjectId,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct WorktreeInfo {
+    pub path: std::path::PathBuf,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub branch: Option<String>,
+    pub name: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub head: Option<String>,
+    #[serde(default)]
+    pub is_main: bool,
+    #[serde(default)]
+    pub managed: bool,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, Default, PartialEq, Eq)]
+pub struct WorktreeListResult {
+    #[serde(default)]
+    pub is_git_repo: bool,
+    #[serde(default)]
+    pub worktrees: Vec<WorktreeInfo>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct ChatSpawnParams {
     pub project: ProjectId,
     #[serde(default)]
@@ -635,6 +667,8 @@ pub struct ChatSpawnParams {
     pub model: Option<String>,
     #[serde(default)]
     pub thinking_level: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub worktree: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
