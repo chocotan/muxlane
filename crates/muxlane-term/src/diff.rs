@@ -56,7 +56,7 @@ impl TermDiff {
     }
 
     pub fn size(&self) -> (u16, u16) {
-        (self.vterm.cols, self.vterm.rows)
+        self.vterm.grid_size()
     }
 
     /// Resizing invalidates every cell: the next frame is a full keyframe.
@@ -396,6 +396,29 @@ mod tests {
             DiffFrame::Patch(_) => {}
             other => panic!("charset-only chunks must stay patchable, got {other:?}"),
         }
+    }
+
+    #[test]
+    fn tmux_redraw_then_paste_keeps_text_after_resize() {
+        let mut diff = TermDiff::new(120, 32);
+        let viewer = VTerm::new(131, 44);
+        diff.resize(131, 44);
+        let redraw = format!(
+            "\x1b[?1049h\x1b[1;44r\x1b[HSYNTHDATA\r\n$ echo TESTTEXT\r\nTESTTEXT\r\n$ {}\x1b[4;3H",
+            "\x1b[K\r\n".repeat(40)
+        );
+        viewer.feed(&diff.feed(redraw.as_bytes()).into_bytes());
+        diff.resize(131, 44);
+        let paste = diff.feed(b"\x1b[7mSYNTHDATA\x1b[m");
+        assert!(matches!(paste, DiffFrame::Full(_)));
+        viewer.feed(&paste.into_bytes());
+        assert_eq!(viewer.line_text(2).unwrap().trim_end(), "TESTTEXT");
+        assert_eq!(viewer.line_text(3).unwrap().trim_end(), "$ SYNTHDATA");
+        assert_eq!(diff.size(), (131, 44));
+        diff.resize(131, 44);
+        assert!(matches!(diff.feed(b"!"), DiffFrame::Patch(_)));
+        diff.resize(120, 32);
+        assert_eq!(diff.vterm.render_snapshot().lines, 32);
     }
 
     #[test]

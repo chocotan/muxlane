@@ -36,6 +36,19 @@ function saveAgentKittyCache(agentId: string, entry: AgentKittyCacheEntry): void
   AGENT_KITTY_CACHE.set(agentId, entry);
 }
 
+type TerminalPasteSource = "paste" | "ctrl-v" | "image";
+
+export async function readTerminalPasteText(
+  hostId: string,
+  source: TerminalPasteSource,
+): Promise<string> {
+  if (window.muxlane?.readTerminalClipboard) {
+    return window.muxlane.readTerminalClipboard(hostId, source === "image");
+  }
+  if (source === "image") return "";
+  return (await navigator.clipboard?.readText()) ?? "";
+}
+
 async function writeSystemClipboard(text: string, alsoSelection = true): Promise<void> {
   if (!text) return;
   try {
@@ -564,17 +577,13 @@ export const TerminalPane: React.FC<TerminalPaneProps> = ({
       return true;
     });
 
-    const pasteClipboard = async (source: "paste" | "ctrl-v" | "image") => {
+    const pasteClipboard = async (source: TerminalPasteSource) => {
       try {
-        let text = "";
-        if (window.muxlane?.readTerminalClipboard) {
-          text = await window.muxlane.readTerminalClipboard(hostId, source !== "paste");
-        } else if (source === "paste") {
-          text = (await navigator.clipboard?.readText()) ?? "";
-        }
+        const text = await readTerminalPasteText(hostId, source);
         if (disposed) return;
         if (text) term.paste(text);
-        else if (source === "ctrl-v") sendInput("\x16"); // Preserve Ctrl+V for the CLI without an image.
+        // Preserve Ctrl+V for the CLI when the clipboard has no text or image.
+        else if (source === "ctrl-v") sendInput("\x16");
       } catch (err) {
         if (!disposed) pushToast(`粘贴失败: ${(err as Error).message}`, "error");
       }

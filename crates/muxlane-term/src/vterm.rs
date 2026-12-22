@@ -644,6 +644,17 @@ impl VTerm {
         self.lock_inner()?.kitty.placement_size(id)
     }
 
+    pub(crate) fn grid_size(&self) -> (u16, u16) {
+        self.lock_inner()
+            .map(|guard| {
+                (
+                    guard.term.columns() as u16,
+                    guard.term.screen_lines() as u16,
+                )
+            })
+            .unwrap_or((self.cols, self.rows))
+    }
+
     pub fn resize(&self, cols: u16, rows: u16) {
         if let Some(mut guard) = self.lock_inner() {
             guard.term.resize(TermDim {

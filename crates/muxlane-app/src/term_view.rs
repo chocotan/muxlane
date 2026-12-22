@@ -775,6 +775,14 @@ impl TermView {
                     // 终端对标准查询（光标位置、窗口像素尺寸…）的应答，写回 PTY 给发起查询的程序。
                     muxlane_term::TermSideEffect::PtyWrite(bytes) => view
                         .update(cx, move |view, _cx| {
+                            // tmux treats XTWINOPS replies as geometry changes even without term.resize.
+                            if view.remote_input.is_some()
+                                && !view.pty_resize_owner.load(Ordering::Relaxed)
+                                && (bytes.starts_with(b"\x1b[8;") || bytes.starts_with(b"\x1b[4;"))
+                                && bytes.ends_with(b"t")
+                            {
+                                return;
+                            }
                             if let Some(sink) = view.input_sink() {
                                 sink.write(&bytes);
                             }
@@ -1150,6 +1158,7 @@ impl TermView {
                 .selection_to_string()
                 .filter(|text| !text.is_empty())
             {
+                cx.write_to_clipboard(ClipboardItem::new_string(text.clone()));
                 Self::write_primary(cx, text);
             }
             handled = true;
@@ -1500,7 +1509,13 @@ impl Render for TermView {
         #[cfg(test)]
         self.renders.set(self.renders.get() + 1);
         let mut snapshot = self.vterm.render_snapshot();
+        let focused = window.is_window_active() && self.focus.is_focused(window);
         if self.bound_window != Some(window.window_handle().window_id()) {
+            // The terminal may already have focus before the listeners below are registered.
+            self.pty_resize_owner.store(focused, Ordering::Relaxed);
+            if focused {
+                self.request_resize();
+            }
             self.bound_window = Some(window.window_handle().window_id());
             self.focus_subscriptions = None;
             self.selecting = false;
@@ -1560,7 +1575,6 @@ impl Render for TermView {
             });
             self.focus_subscriptions = Some((focus_in, focus_out, activation));
         }
-        let focused = window.is_window_active() && self.focus.is_focused(window);
         let font_family = self.font_family.clone();
         let term_theme = self.theme;
         if let Some(writer) = &self.writer {
@@ -2556,12 +2570,27 @@ mod tests {
             shift: true,
             ..Default::default()
         };
+        visual.update(|_, cx| cx.write_to_clipboard(ClipboardItem::new_string("old".into())));
         visual.simulate_mouse_down(start, MouseButton::Left, shift);
         visual.simulate_mouse_move(end, Some(MouseButton::Left), shift);
-        visual.update(|window, cx| window.simulate_next_frame(cx));
+        // 下一帧前松开，复制也必须包含最后一次移动。
         visual.simulate_mouse_up(end, MouseButton::Left, shift);
-        visual.update(|_, cx| assert!(term.read(cx).vterm.selection_to_string().is_some()));
+        let selected = visual.update(|_, cx| term.read(cx).vterm.selection_to_string().unwrap());
+        assert!(!selected.is_empty());
+        let check_clipboards = |_: &mut Window, cx: &mut gpui::App| {
+            assert_eq!(
+                cx.read_from_clipboard().unwrap().text().as_ref(),
+                Some(&selected)
+            );
+            #[cfg(any(target_os = "linux", target_os = "freebsd"))]
+            assert_eq!(
+                cx.read_from_primary().unwrap().text().as_ref(),
+                Some(&selected)
+            );
+        };
+        visual.update(check_clipboards);
         visual.simulate_click(start, shift);
+        visual.update(check_clipboards);
         assert_eq!(visual.opened_url(), None);
 
         visual.simulate_click(start, Default::default());
@@ -2574,6 +2603,50 @@ mod tests {
             "link clicks must not reach the PTY"
         );
         visual.update(|_, cx| assert!(!term.read(cx).selecting));
+    }
+
+    #[test]
+    fn already_focused_remote_terminal_sends_its_initial_size() {
+        use gpui::{TestAppContext, VisualTestContext};
+
+        let mut cx = TestAppContext::single();
+        let (sender, mut receiver) = tokio::sync::mpsc::unbounded_channel();
+        let term = cx.new(|cx| {
+            TermView::new_remote(
+                "initial-size".into(),
+                VTerm::new_with_clipboard(120, 32),
+                sender,
+                "monospace".into(),
+                Theme::for_mode(Default::default()),
+                false,
+                cx,
+            )
+        });
+        let handle = cx.add_window(|_, _| TestTermRoot {
+            term: None,
+            inset: gpui::px(0.),
+        });
+        let mut visual = VisualTestContext::from_window(handle.into(), &cx);
+        visual.simulate_resize(size(gpui::px(1000.), gpui::px(700.)));
+        visual.update(|window, cx| {
+            window.activate_window();
+            window.focus(&term.read(cx).focus.clone(), cx);
+            window.draw(cx).clear(cx);
+        });
+        handle
+            .update(&mut cx, |root, _, cx| {
+                root.term = Some(term.clone());
+                cx.notify();
+            })
+            .unwrap();
+        visual.update(|window, cx| window.draw(cx).clear(cx));
+        cx.run_until_parked();
+        cx.executor().advance_clock(PTY_RESIZE_DEBOUNCE * 4);
+        cx.run_until_parked();
+        let dims = visual.update(|_, cx| *term.read(cx).last_dims.lock().unwrap());
+        assert!(
+            matches!(receiver.try_recv(), Ok(RemoteTermCommand::Resize(c, r)) if (c, r) == dims)
+        );
     }
 
     #[test]
@@ -2612,6 +2685,14 @@ mod tests {
             receiver.try_recv().is_err(),
             "an unfocused terminal must not drive the shared PTY size"
         );
+
+        // tmux accepts a CSI 18t reply as a resize even without a PTY resize.
+        visual.update(|_, cx| term.read(cx).vterm.feed(b"\x1b[18t\x1b[14t\x1b[6n"));
+        cx.run_until_parked();
+        assert!(
+            matches!(receiver.try_recv(), Ok(RemoteTermCommand::Input(bytes)) if bytes.ends_with(b"R"))
+        );
+        assert!(receiver.try_recv().is_err());
 
         // 拿到尺寸属主（聚焦）后必须补发当前尺寸，否则 tmux 停在旧尺寸。
         let focus = visual.update(|_, cx| term.read(cx).focus.clone());

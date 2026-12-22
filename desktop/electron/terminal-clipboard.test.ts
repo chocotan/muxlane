@@ -22,7 +22,7 @@ function clipboard(text: string, png?: Buffer) {
 }
 
 describe("terminal clipboard", () => {
-  it("preserves normal text paste and leaves Ctrl+V to the CLI without an image", async () => {
+  it("preserves normal text paste and returns empty for an image-only read without an image", async () => {
     expect(await readTerminalClipboard(clipboard("a\nb", bytes), local, false)).toBe("a\nb");
     expect(await readTerminalClipboard(clipboard("a\nb"), local, true)).toBe("");
     expect(await readTerminalClipboard(clipboard(""), local, false)).toBe("");
