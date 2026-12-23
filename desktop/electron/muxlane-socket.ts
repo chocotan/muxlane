@@ -32,7 +32,9 @@ function findMuxlaneBinary(repoRoot: string): string | null {
     .sort((a, b) => fs.statSync(b).mtimeMs - fs.statSync(a).mtimeMs);
   if (localBuilds.length > 0) return localBuilds[0];
 
+  const dataHome = process.env.XDG_DATA_HOME || path.join(os.homedir(), ".local", "share");
   const fallbacks = [
+    path.join(dataHome, "muxlane", "bin", "muxlane"),
     path.join(os.homedir(), ".cargo", "bin", "muxlane"),
     "/usr/local/bin/muxlane",
     "/usr/bin/muxlane",
