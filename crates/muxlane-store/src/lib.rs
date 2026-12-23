@@ -280,7 +280,7 @@ pub struct PersistedApp {
 
 impl PersistedApp {
     /// A snapshot that lists every saved session as an idle agent under its project, so the
-    /// UI can restore its layout immediately. Sessions that turn out to be dead are removed
+    /// UI can restore its layout immediately. Sessions that cannot be restored are removed
     /// when the real snapshot arrives after `restore_sessions`.
     pub fn provisional_snapshot(&self, mut snapshot: Snapshot) -> Snapshot {
         for saved in &self.sessions {

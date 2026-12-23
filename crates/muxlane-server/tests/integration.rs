@@ -1161,6 +1161,56 @@ async fn restore_sessions_publishes_one_batched_notification_with_all_sessions()
 }
 
 #[tokio::test]
+async fn restore_sessions_respawns_terminal_sessions_missing_after_reboot() {
+    let (server, _sock, _state, _dirty, dir) = spawn_server().await;
+    let project_dir = dir.path().join("reboot-project");
+    std::fs::create_dir(&project_dir).unwrap();
+    let project = server
+        .add_project(project_params(project_dir.display().to_string(), false))
+        .await
+        .unwrap();
+    let agent_id = muxlane_core::model::new_id("shell");
+    let tmux = format!("muxlane-{agent_id}");
+    assert!(!tmux_session_exists(&tmux));
+    let persisted = muxlane_store::PersistedApp {
+        projects: vec![project.clone()],
+        sessions: vec![muxlane_store::PersistedAgent {
+            agent_id: agent_id.clone(),
+            project_id: project.id.clone(),
+            agent_type: AgentType::Shell,
+            title: "after reboot".into(),
+            title_is_custom: true,
+            tmux_session: tmux.clone(),
+            worktree: None,
+            workdir: None,
+        }],
+        ..Default::default()
+    };
+    server.restore_sessions(&persisted).await;
+    let _cleanup = KillTmuxSessionOnDrop(tmux.clone());
+
+    let snapshot = server.snapshot().await;
+    let restored = snapshot
+        .agent(&agent_id)
+        .expect("dead terminal session must be respawned after reboot");
+    assert_eq!(restored.title, "after reboot");
+    assert!(restored.title_is_custom);
+    assert_eq!(restored.agent_type, AgentType::Shell);
+    assert_eq!(restored.tmux_session.as_deref(), Some(tmux.as_str()));
+    assert!(server.session(&agent_id).await.is_some());
+    for _ in 0..100 {
+        if tmux_session_exists(&tmux) {
+            break;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+    }
+    assert!(
+        tmux_session_exists(&tmux),
+        "respawned tmux session never appeared"
+    );
+}
+
+#[tokio::test]
 async fn shell_foreground_agent_identity_tracks_process_entry_exit_and_reentry() {
     let (server, _socket, _state, _dirty, directory) = spawn_server().await;
     let project = server

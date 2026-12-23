@@ -31,22 +31,32 @@ impl MuxlaneServer {
                 continue;
             };
             pending.push(async move {
-                if !tmux_session_alive(&saved.tmux_session).await {
-                    return None;
+                let restored = if tmux_session_alive(&saved.tmux_session).await {
+                    self.attach_tmux(
+                        &saved.agent_id,
+                        saved.agent_type,
+                        &saved.title,
+                        saved.title_is_custom,
+                        &saved.tmux_session,
+                        &project,
+                        saved.worktree.clone(),
+                        saved.workdir.clone(),
+                    )
+                    .await
+                } else {
+                    self.respawn_terminal_session(saved, &project).await
+                };
+                match restored {
+                    Ok((instance, session)) => Some((project, instance, session)),
+                    Err(error) => {
+                        tracing::warn!(
+                            agent = %saved.agent_id,
+                            %error,
+                            "restore terminal session failed"
+                        );
+                        None
+                    }
                 }
-                self.attach_tmux(
-                    &saved.agent_id,
-                    saved.agent_type,
-                    &saved.title,
-                    saved.title_is_custom,
-                    &saved.tmux_session,
-                    &project,
-                    saved.worktree.clone(),
-                    saved.workdir.clone(),
-                )
-                .await
-                .ok()
-                .map(|(instance, session)| (project, instance, session))
             });
         }
         for (project, instance, session) in futures::future::join_all(pending)
@@ -339,6 +349,90 @@ impl MuxlaneServer {
             tmux_session: Some(tmux_session.to_string()),
             worktree,
             workdir,
+        };
+        Ok((instance, session))
+    }
+
+    /// 机器重启后 tmux 会话已消失：按保存的项目、目录、会话类型与标题重新拉起终端。
+    async fn respawn_terminal_session(
+        &self,
+        saved: &muxlane_store::PersistedAgent,
+        project: &Project,
+    ) -> anyhow::Result<(AgentInstance, Arc<muxlane_term::PtySession>)> {
+        use muxlane_core::model::AgentType;
+        let cwd = saved
+            .workdir
+            .clone()
+            .filter(|dir| dir.is_dir())
+            .unwrap_or_else(|| project.path.clone());
+        // id 前缀记录创建时的类型：shell_ 开头的会话即使前台探测成 Agent，
+        // 重启后也从 Shell 拉起；只有预设启动的终端应用才按原 Agent 重新打开。
+        let saved_type = if saved.agent_id.starts_with("shell_") {
+            AgentType::Shell
+        } else {
+            saved.agent_type
+        };
+        let presets = muxlane_core::builtin_presets(muxlane_term::default_shell_program());
+        let preset = presets.iter().find(|preset| preset.agent_type == saved_type);
+        let (agent_type, program_override, args, env) = if saved_type == AgentType::Shell {
+            (AgentType::Shell, None, Vec::new(), Vec::new())
+        } else if let Some(preset) = preset {
+            match preset.executable_in(&cwd) {
+                Some(program) => (
+                    saved_type,
+                    Some(program.to_string_lossy().into_owned()),
+                    preset.args.clone(),
+                    preset
+                        .env
+                        .iter()
+                        .map(|(key, value)| (key.clone(), value.clone()))
+                        .collect(),
+                ),
+                // Agent CLI 不再可用时至少保留一个可用的 Shell 终端。
+                None => (AgentType::Shell, None, Vec::new(), Vec::new()),
+            }
+        } else {
+            (AgentType::Shell, None, Vec::new(), Vec::new())
+        };
+        let tmux_session = if saved.tmux_session.trim().is_empty() {
+            format!("muxlane-{}", saved.agent_id)
+        } else {
+            saved.tmux_session.clone()
+        };
+        let mut cfg = muxlane_term::LaunchCfg {
+            agent: saved.agent_id.clone(),
+            agent_type,
+            cwd,
+            env,
+            program_override,
+            args,
+            cols: 120,
+            rows: 32,
+            tmux_session: Some(tmux_session.clone()),
+        };
+        cfg.env
+            .push(("MUXLANE_AGENT_ID".into(), saved.agent_id.clone()));
+        cfg.env.push((
+            "MUXLANE_SOCKET".into(),
+            self.socket_path().display().to_string(),
+        ));
+        cfg.env
+            .push(("MUXLANE_HOOK_TOKEN".into(), self.hook_token(&saved.agent_id)));
+        let session = tokio::task::spawn_blocking(move || muxlane_term::PtySession::spawn(cfg))
+            .await
+            .context("respawn tmux task")??;
+        let instance = AgentInstance {
+            id: saved.agent_id.clone(),
+            project: project.id.clone(),
+            agent_type,
+            title: saved.title.clone(),
+            title_is_custom: saved.title_is_custom,
+            status: AgentStatus::Idle,
+            status_since: muxlane_core::model::now_secs(),
+            seen: true,
+            tmux_session: Some(tmux_session),
+            worktree: saved.worktree.clone(),
+            workdir: saved.workdir.clone(),
         };
         Ok((instance, session))
     }
